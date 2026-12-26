@@ -81,12 +81,101 @@ reconciliation can prevent normal appends from reopening until delivery is
 verified on the current PostgreSQL promotion timeline. See
 [replay tooling](../tools/replay/README.md) for the public recovery mechanism.
 
+## Bounded replay transactions
+
+The projection transaction runner now exposes
+[`processBatch(records, apply, options)`](../packages/projection-runtime/src/index.ts)
+for replay workers. It shares envelope validation, inbox deduplication,
+upcasting and transaction/abort handling with single-record `process()`.
+The existing live [Kafka adapter](../packages/projection-runtime/src/kafka.ts)
+still calls `process()`; it has not been switched to batch consumption.
+
+```mermaid
+sequenceDiagram
+    participant W as Replay worker (one partition)
+    participant R as ProjectionTransactionRunner
+    participant P as PostgreSQL
+    W->>R: processBatch(records 100..102)
+    R->>R: Validate range, envelope and headers
+    R->>P: BEGIN
+    R->>P: Lock generation/partition checkpoint
+    Note over R,P: expected next offset = 100
+    loop Each record, in offset order
+        R->>P: Insert inbox or verify duplicate hash
+        opt New business event
+            R->>P: Handler writes generation-specific model
+        end
+    end
+    alt All records succeed
+        R->>P: Advance checkpoint to 103
+        R->>P: COMMIT
+        R-->>W: durable nextOffset=103
+        Note over W: Only now commit transport offset
+    else Handler or DB operation fails before commit
+        R->>P: ROLLBACK
+        R-->>W: Error; retry same range
+    end
+```
+
+- Each batch must be nonempty, within the configured bound (default 128,
+  maximum 1,000 records), and contain consecutive physical offsets from one
+  topic partition. The bound limits record count, not payload bytes; callers
+  should also budget bytes and transaction duration.
+- Initialize the checkpoint with
+  [`ProjectionCheckpointStore.ensureAtLowWatermark()`](../packages/projection-runtime/src/index.ts)
+  using a verified start position. Missing checkpoints and offset gaps fail
+  closed. Physical Kafka gaps require separate proof at the transport layer;
+  the batch API deliberately never guesses that a gap is safe.
+- The checkpoint is locked once. The inbox and all read-model writes use
+  the same transaction. A failed later handler rolls back earlier writes.
+  Committed prefixes are skipped on retry; an identical event ID at a new
+  offset is verified by hash and does not invoke the handler again.
+- The caller owns generation-specific model tables, source selection, reading
+  consecutive batches, committing the returned durable offset, and any
+  transport-specific gap handling. Only transactional database side effects
+  are covered.
+- `eventNumber` remains an allocation identifier, not a safe global
+  snapshot cursor. This API consumes transport offsets, not a direct SQL
+  query ordered by event number.
+
+Example for a worker that has already verified the retained start position and
+read one consecutive batch from the replay topic:
+
+```ts
+const checkpoints = new ProjectionCheckpointStore(pool, identity);
+await checkpoints.ensureAtLowWatermark(topic, partition, verifiedStartOffset);
+
+const runner = new ProjectionTransactionRunner(pool, identity, transform);
+const result = await runner.processBatch(records, apply, {
+  maxRecords: 128,
+  transactionTimeoutMs: 10_000,
+});
+await consumer.commit(topic, partition, result.nextOffset);
+```
+
+The example assumes an established transport adapter and generation; it is not
+a standalone replay command. If the offset commit fails after PostgreSQL has
+committed, re-read from the durable checkpoint on assignment, as the existing
+Kafka adapter does.
+
+See the [transaction-double unit tests](../tests/unit/projection-batch.test.ts)
+and the [real PostgreSQL transaction tests](../tests/integration/projection-transaction.test.ts).
+The latter require Docker; the batch integration test has not yet been executed
+in the cloud environment. No throughput improvement is claimed without a
+comparative benchmark.
+
 ## Proposed next architecture: rebuilding and live views
 
-The current public projection runtime already includes inboxes, checkpoints,
-schema upcasting and generation records. It does not provide a complete generic
-historical-rebuild plus snapshot/SSE/browser demo. The following design is a
-target rather than an implemented feature.
+The runtime includes inboxes, checkpoints, schema upcasting, generation records
+and the bounded batch API above. The existing
+[ReplayCoordinator](../tools/replay/src/index.ts) creates a building generation
+and a temporary replay connector, checks 24 partition barriers, verified
+consumer lag and full-fold checksum, and updates generation statuses in one
+transaction. See its [operator workflow](../tools/replay/README.md).
+Those are existing code paths, not a proof that an arbitrary read model has a
+race-free snapshot or online generation handoff; the application must supply
+valid verification and read-model routing. The following combined live-view
+design is a target, not an implemented end-to-end feature.
 
 ```mermaid
 flowchart LR
@@ -106,9 +195,12 @@ flowchart LR
 ### Rebuild requirements
 
 - Select relevant event types using an authoritative, safe scan boundary rather
-  than assuming an allocated event number is a commit-order cursor.
+  than assuming an allocated event number is a commit-order cursor. Existing
+  replay tooling uses a dedicated connector and partition barriers.
 - Make replay deterministic; use bounded transactional batches. A failed batch
-  must not expose partial read-model state or advance its checkpoint.
+  must not expose partial read-model state or advance its checkpoint. The
+  batch transaction primitive above implements that boundary; the replay
+  worker must still connect it to the historical feed.
 - Continue to ingest live changes while a replacement generation builds. Define
   how history/live overlap is deduplicated and how catch-up is verified.
 - Do not switch the active generation until it is complete and consistent; retain
@@ -142,5 +234,8 @@ introducing application-specific business code.
   `tests/integration/consumer-kafka-crash-recovery.test.ts`,
   `tests/integration/consumer-postgres-recovery.test.ts`,
   `tests/integration/replay-coordinator.test.ts`.
-- Historical replay and live API: proposed; test before making guarantee claims.
+- Bounded replay transaction: `tests/unit/projection-batch.test.ts`,
+  `tests/integration/projection-transaction.test.ts` (integration pending).
+- Complete historical rebuild worker and live API: proposed; test before
+  making guarantee claims.
 - Measurements: [benchmark methodology](benchmarks.md).

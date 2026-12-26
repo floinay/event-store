@@ -379,6 +379,27 @@ export class ProjectionCheckpointStore {
   }
 }
 
+export interface ProjectionProcessOptions {
+  allowReadCommittedOffsetGap?: boolean;
+  transactionTimeoutMs?: number;
+  abortSignal?: AbortSignal;
+}
+
+export interface ProjectionBatchOptions {
+  /** Default 128; cannot exceed 1,000 records per transaction. */
+  maxRecords?: number;
+  transactionTimeoutMs?: number;
+  abortSignal?: AbortSignal;
+}
+
+export type ProjectionRecordResult = "processed" | "duplicate";
+
+export interface ProjectionBatchResult {
+  readonly records: readonly ProjectionRecordResult[];
+  /** The durable next offset after the transaction committed. */
+  readonly nextOffset: bigint;
+}
+
 /** Commits model mutation, inbox marker and checkpoint in one database transaction. */
 export class ProjectionTransactionRunner {
   constructor(
@@ -396,19 +417,65 @@ export class ProjectionTransactionRunner {
   async process(
     record: ConsumedRecord,
     apply: ProjectionHandler,
-    options: {
-      allowReadCommittedOffsetGap?: boolean;
-      transactionTimeoutMs?: number;
-      abortSignal?: AbortSignal;
-    } = {},
-  ): Promise<"processed" | "duplicate"> {
-    const transactionStarted = performance.now();
+    options: ProjectionProcessOptions = {},
+  ): Promise<ProjectionRecordResult> {
+    const result = await this.processRecords([record], apply, options, false);
+    return result.records[0]!;
+  }
+
+  /**
+   * Replay a bounded consecutive range from ONE topic partition in ONE DB
+   * transaction. Initialize the building generation's checkpoint from the
+   * authoritative retained start position before calling this method.
+   * Callers commit a transport offset only after this method resolves.
+   */
+  async processBatch(
+    records: readonly ConsumedRecord[],
+    apply: ProjectionHandler,
+    options: ProjectionBatchOptions = {},
+  ): Promise<ProjectionBatchResult> {
+    const maxRecords = options.maxRecords ?? 128;
     if (
-      options.transactionTimeoutMs !== undefined &&
-      (!Number.isInteger(options.transactionTimeoutMs) ||
-        options.transactionTimeoutMs <= 0)
+      !Number.isSafeInteger(maxRecords) ||
+      maxRecords < 1 ||
+      maxRecords > 1_000
     )
-      throw new TypeError("transactionTimeoutMs must be a positive integer");
+      throw new TypeError("maxRecords must be an integer between 1 and 1000");
+    if (records.length < 1 || records.length > maxRecords)
+      throw new RangeError(
+        "projection batch must contain 1 to maxRecords records",
+      );
+    const first = records[0]!;
+    for (const [index, record] of records.entries()) {
+      if (record.topic !== first.topic || record.partition !== first.partition)
+        throw new ProjectionGapError(
+          "projection batch must use one topic partition",
+        );
+      if (record.offset < 0n || record.offset !== first.offset + BigInt(index))
+        throw new ProjectionGapError(
+          "projection batch offsets must be consecutive",
+        );
+    }
+    return this.processRecords(
+      records,
+      apply,
+      {
+        ...(options.transactionTimeoutMs === undefined
+          ? {}
+          : { transactionTimeoutMs: options.transactionTimeoutMs }),
+        ...(options.abortSignal === undefined
+          ? {}
+          : { abortSignal: options.abortSignal }),
+      },
+      true,
+    );
+  }
+
+  private decode(record: ConsumedRecord): {
+    event: StoredEvent;
+    infrastructureEvent: boolean;
+    hash: string;
+  } {
     const wireValue = record.value.toString();
     const envelope = JSON.parse(wireValue);
     const storedEvent = StoredEventSchema.parse(envelope);
@@ -436,6 +503,27 @@ export class ProjectionTransactionRunner {
       );
     if (record.key !== partitionKey(event))
       throw new ProjectionIntegrityError("Kafka key does not match envelope");
+    return { event, infrastructureEvent, hash };
+  }
+
+  private async processRecords(
+    records: readonly ConsumedRecord[],
+    apply: ProjectionHandler,
+    options: ProjectionProcessOptions,
+    requireCheckpoint: boolean,
+  ): Promise<ProjectionBatchResult> {
+    const transactionStarted = performance.now();
+    if (
+      options.transactionTimeoutMs !== undefined &&
+      (!Number.isInteger(options.transactionTimeoutMs) ||
+        options.transactionTimeoutMs <= 0)
+    )
+      throw new TypeError("transactionTimeoutMs must be a positive integer");
+    const first = records[0]!;
+    const decoded = records.map((record) => ({
+      record,
+      ...this.decode(record),
+    }));
     await this.crashBarrier?.hit("before_database_connection");
     const client = await this.pool.connect();
     // PostgreSQL emits a terminal socket error after transaction_timeout has
@@ -461,6 +549,7 @@ export class ProjectionTransactionRunner {
     const externalAbort = new Promise<never>((_, reject) => {
       rejectExternalAbort = reject;
     });
+    void externalAbort.catch(() => undefined);
     const onExternalAbort = (): void => {
       rejectExternalAbort(
         new ProjectionRebalanceError("projection assignment was revoked"),
@@ -489,95 +578,119 @@ export class ProjectionTransactionRunner {
         [
           this.identity.name,
           this.identity.generationId,
-          record.topic,
-          record.partition,
+          first.topic,
+          first.partition,
         ],
       );
       assertNotRebalanced();
-      const nextOffset =
-        checkpoint.rows[0] === undefined
-          ? record.offset
-          : BigInt(checkpoint.rows[0].next_offset);
-      if (record.offset > nextOffset && !options.allowReadCommittedOffsetGap) {
-        this.metrics?.gapIncident();
+
+      if (checkpoint.rows[0] === undefined && requireCheckpoint)
         throw new ProjectionGapError(
-          `expected ${nextOffset}, got ${record.offset}`,
+          "projection batch requires an initialized durable checkpoint",
         );
-      }
-      if (record.offset < nextOffset) {
-        await client.query("COMMIT");
-        this.metrics?.inboxDuplicate();
-        return "duplicate";
-      }
-      const inserted = await client.query(
-        `INSERT INTO projection_runtime.inbox(projection_name,generation_id,event_id,envelope_sha256,topic_name,partition_no,kafka_offset,processed_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp()) ON CONFLICT DO NOTHING`,
-        [
-          this.identity.name,
-          this.identity.generationId,
-          event.eventId,
-          hash,
-          record.topic,
-          record.partition,
-          record.offset.toString(),
-        ],
-      );
-      assertNotRebalanced();
-      if (inserted.rowCount === 0) {
-        this.metrics?.inboxDuplicate();
-        const existing = await client.query<{ envelope_sha256: string }>(
-          "SELECT envelope_sha256 FROM projection_runtime.inbox WHERE projection_name=$1 AND generation_id=$2 AND event_id=$3",
-          [this.identity.name, this.identity.generationId, event.eventId],
+      let nextOffset =
+        checkpoint.rows[0] === undefined
+          ? first.offset
+          : BigInt(checkpoint.rows[0].next_offset);
+      const results: ProjectionRecordResult[] = [];
+      let lastEvent: StoredEvent | undefined;
+      for (const { record, event, infrastructureEvent, hash } of decoded) {
+        if (
+          record.offset > nextOffset &&
+          !options.allowReadCommittedOffsetGap
+        ) {
+          this.metrics?.gapIncident();
+          throw new ProjectionGapError(
+            `expected ${nextOffset}, got ${record.offset}`,
+          );
+        }
+        if (record.offset < nextOffset) {
+          this.metrics?.inboxDuplicate();
+          results.push("duplicate");
+          continue;
+        }
+        const inserted = await client.query(
+          `INSERT INTO projection_runtime.inbox(projection_name,generation_id,event_id,envelope_sha256,topic_name,partition_no,kafka_offset,processed_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp()) ON CONFLICT DO NOTHING`,
+          [
+            this.identity.name,
+            this.identity.generationId,
+            event.eventId,
+            hash,
+            record.topic,
+            record.partition,
+            record.offset.toString(),
+          ],
         );
-        if (existing.rows[0]?.envelope_sha256 !== hash)
-          throw new ProjectionIntegrityError(
-            "event id was previously observed with another hash",
-          );
-      } else if (!infrastructureEvent) {
-        await this.crashBarrier?.hit("after_inbox_insert");
-        const applied = apply(client, event, abort.signal);
-        const races: Promise<void>[] = [applied, externalAbort];
-        if (options.transactionTimeoutMs !== undefined)
-          races.push(
-            new Promise<never>((_, reject) => {
-              timeout = setTimeout(() => {
-                reject(
-                  new ProjectionHandlerTimeoutError(
-                    `projection handler exceeded ${options.transactionTimeoutMs}ms`,
-                  ),
-                );
-                abort.abort();
-              }, options.transactionTimeoutMs);
-            }),
-          );
-        const handlerStarted = performance.now();
-        await Promise.race(races);
-        this.metrics?.observeHandler(performance.now() - handlerStarted);
         assertNotRebalanced();
-        await this.crashBarrier?.hit("after_read_model_mutation");
+        if (inserted.rowCount === 0) {
+          this.metrics?.inboxDuplicate();
+          const existing = await client.query<{ envelope_sha256: string }>(
+            "SELECT envelope_sha256 FROM projection_runtime.inbox WHERE projection_name=$1 AND generation_id=$2 AND event_id=$3",
+            [this.identity.name, this.identity.generationId, event.eventId],
+          );
+          if (existing.rows[0]?.envelope_sha256 !== hash)
+            throw new ProjectionIntegrityError(
+              "event id was previously observed with another hash",
+            );
+        } else if (!infrastructureEvent) {
+          await this.crashBarrier?.hit("after_inbox_insert");
+          const handlerStarted = performance.now();
+          const applied = apply(client, event, abort.signal);
+          const races: Promise<void>[] = [applied, externalAbort];
+          if (options.transactionTimeoutMs !== undefined)
+            races.push(
+              new Promise<never>((_, reject) => {
+                timeout = setTimeout(() => {
+                  reject(
+                    new ProjectionHandlerTimeoutError(
+                      `projection handler exceeded ${options.transactionTimeoutMs}ms`,
+                    ),
+                  );
+                  abort.abort();
+                }, options.transactionTimeoutMs);
+              }),
+            );
+          try {
+            await Promise.race(races);
+            this.metrics?.observeHandler(performance.now() - handlerStarted);
+          } finally {
+            if (timeout !== undefined) clearTimeout(timeout);
+            timeout = undefined;
+          }
+          assertNotRebalanced();
+          await this.crashBarrier?.hit("after_read_model_mutation");
+        }
+        assertNotRebalanced();
+        nextOffset = record.offset + 1n;
+        lastEvent = event;
+        results.push(inserted.rowCount === 1 ? "processed" : "duplicate");
       }
-      assertNotRebalanced();
-      await client.query(
-        `INSERT INTO projection_runtime.checkpoints(projection_name,generation_id,topic_name,partition_no,next_offset,last_event_id,updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp())
-         ON CONFLICT (projection_name,generation_id,topic_name,partition_no)
-         DO UPDATE SET next_offset=EXCLUDED.next_offset,last_event_id=EXCLUDED.last_event_id,updated_at=EXCLUDED.updated_at`,
-        [
-          this.identity.name,
-          this.identity.generationId,
-          record.topic,
-          record.partition,
-          (record.offset + 1n).toString(),
-          event.eventId,
-        ],
-      );
-      assertNotRebalanced();
-      await this.crashBarrier?.hit("after_checkpoint_update");
+      if (lastEvent !== undefined) {
+        await client.query(
+          `INSERT INTO projection_runtime.checkpoints(projection_name,generation_id,topic_name,partition_no,next_offset,last_event_id,updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp())
+           ON CONFLICT (projection_name,generation_id,topic_name,partition_no)
+           DO UPDATE SET next_offset=EXCLUDED.next_offset,last_event_id=EXCLUDED.last_event_id,updated_at=EXCLUDED.updated_at`,
+          [
+            this.identity.name,
+            this.identity.generationId,
+            first.topic,
+            first.partition,
+            nextOffset.toString(),
+            lastEvent.eventId,
+          ],
+        );
+        assertNotRebalanced();
+        await this.crashBarrier?.hit("after_checkpoint_update");
+      }
       assertNotRebalanced();
       await client.query("COMMIT");
-      this.metrics?.observeCheckpointAge(event.recordedAt);
-      await this.crashBarrier?.hit("after_database_commit");
-      return inserted.rowCount === 1 ? "processed" : "duplicate";
+      if (lastEvent !== undefined) {
+        this.metrics?.observeCheckpointAge(lastEvent.recordedAt);
+        await this.crashBarrier?.hit("after_database_commit");
+      }
+      return { records: results, nextOffset };
     } catch (error) {
       // transaction_timeout intentionally terminates the backend. Never place
       // that connection back in the pool after PostgreSQL reports 25P04.

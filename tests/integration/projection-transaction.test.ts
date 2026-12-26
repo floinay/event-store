@@ -1,14 +1,16 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
-import { canonicalJson, uuidv7 } from "@event-store/contracts";
+import { canonicalJson, partitionKey, uuidv7 } from "@event-store/contracts";
 import { PostgresEventStore } from "@event-store/postgres-store";
 import {
+  ProjectionCheckpointStore,
   ProjectionGapError,
   ProjectionMetrics,
   ProjectionTransactionRunner,
 } from "@event-store/projection-runtime";
 import { EventStoreStack } from "../fixtures/event-store-stack.js";
 import type { Pool } from "pg";
+import { inventoryFixture } from "../../examples/inventory/src/fixture.js";
 
 const suite = process.env.RUN_INTEGRATION === "true" ? describe : describe.skip;
 const sleep = (milliseconds: number): Promise<void> =>
@@ -241,6 +243,107 @@ suite("projection crash boundary", () => {
         )
       ).rows[0]?.next_offset,
     ).toBe("2");
+  });
+
+  it("commits a bounded replay batch atomically and resumes after commit", async () => {
+    const identity = { name: "inventory-batch", generationId: uuidv7() };
+    await pool.query(
+      "CREATE SCHEMA projection_batch_test; CREATE TABLE projection_batch_test.events(event_id uuid PRIMARY KEY, sequence bigserial)",
+    );
+    await pool.query(
+      "INSERT INTO projection_runtime.generations(projection_name,generation_id,status,created_at) VALUES ($1,$2,'building',clock_timestamp())",
+      [identity.name, identity.generationId],
+    );
+    const topic = "inventory-replay";
+    const checkpoint = new ProjectionCheckpointStore(pool, identity);
+    await checkpoint.ensureAtLowWatermark(topic, 0, 0n);
+    const fixture = inventoryFixture();
+    const events = fixture.filter(
+      (event) => event.aggregateId === fixture[0]!.aggregateId,
+    );
+    const batch = events.map((event, index) => {
+      const value = canonicalJson(event);
+      return {
+        topic,
+        partition: 0,
+        offset: BigInt(index),
+        key: partitionKey(event),
+        value,
+        headers: {
+          id: event.eventId,
+          type: event.eventName,
+          envelopeHash: createHash("sha256").update(value).digest("hex"),
+          namespace: event.namespace,
+          aggregateType: event.aggregateType,
+          streamRevision: event.streamRevision,
+        },
+      };
+    });
+    const metrics = new ProjectionMetrics();
+    const runner = new ProjectionTransactionRunner(
+      pool,
+      identity,
+      (event) => event,
+      undefined,
+      metrics,
+    );
+    await expect(
+      runner.processBatch(batch, async (client, event) => {
+        await client.query(
+          "INSERT INTO projection_batch_test.events(event_id) VALUES ($1)",
+          [event.eventId],
+        );
+        if (event.eventId === events[1]!.eventId)
+          throw new Error("batch failure");
+      }),
+    ).rejects.toThrow("batch failure");
+    const readModel = () =>
+      pool.query<{ event_id: string }>(
+        "SELECT event_id FROM projection_batch_test.events ORDER BY sequence",
+      );
+    const inbox = () =>
+      pool.query<{ count: number }>(
+        "SELECT count(*)::int AS count FROM projection_runtime.inbox WHERE projection_name=$1 AND generation_id=$2",
+        [identity.name, identity.generationId],
+      );
+    expect((await readModel()).rows).toEqual([]);
+    expect((await inbox()).rows[0]?.count).toBe(0);
+    expect(await checkpoint.nextOffset(topic, 0)).toBe(0n);
+    const postCommitCrash = new ProjectionTransactionRunner(
+      pool,
+      identity,
+      (event) => event,
+      {
+        hit: (point) => {
+          if (point === "after_database_commit")
+            throw new Error("simulated post-commit crash");
+        },
+      },
+    );
+    await expect(
+      postCommitCrash.processBatch(batch, async (client, event) => {
+        await client.query(
+          "INSERT INTO projection_batch_test.events(event_id) VALUES ($1)",
+          [event.eventId],
+        );
+      }),
+    ).rejects.toThrow("simulated post-commit crash");
+    expect(await checkpoint.nextOffset(topic, 0)).toBe(2n);
+    expect((await readModel()).rows).toEqual(
+      events.map((event) => ({ event_id: event.eventId })),
+    );
+    expect((await inbox()).rows[0]?.count).toBe(2);
+    await expect(
+      runner.processBatch(batch, async () => {
+        throw new Error("duplicate reached handler");
+      }),
+    ).resolves.toEqual({ records: ["duplicate", "duplicate"], nextOffset: 2n });
+    expect((await readModel()).rows).toEqual(
+      events.map((event) => ({ event_id: event.eventId })),
+    );
+    expect(metrics.prometheus()).toContain(
+      "event_store_projection_db_transaction_duration_seconds_count 2",
+    );
   });
 
   it("exposes deterministic crash barriers at every PostgreSQL boundary", async () => {
