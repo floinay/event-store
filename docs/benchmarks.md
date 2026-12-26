@@ -20,6 +20,10 @@ uses wall-clock samples across processes, so synchronize clocks and report the
 clock uncertainty if running on separate hosts. Monotonic durations should be
 used when the start and end are measured by the same process.
 
+See [targeted integration reliability evidence](reliability-evidence.md)
+for the latest demonstrated failure boundaries. That run is not a latency
+or rebuild-throughput benchmark.
+
 A previously recorded latency is not evidence of a current production result.
 Transport latency does not prove projection or browser latency. Throughput and
 latency distributions must be reported separately.

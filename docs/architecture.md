@@ -160,9 +160,11 @@ Kafka adapter does.
 
 See the [transaction-double unit tests](../tests/unit/projection-batch.test.ts)
 and the [real PostgreSQL transaction tests](../tests/integration/projection-transaction.test.ts).
-The latter require Docker; the batch integration test has not yet been executed
-in the cloud environment. No throughput improvement is claimed without a
-comparative benchmark.
+The batch integration test passed in a real PostgreSQL container on the
+tested code revision; the existing eight-case Kafka process-crash suite
+also passed. See [reliability evidence](reliability-evidence.md) for exact
+revision, environment and limits. No throughput improvement is claimed
+without a comparative benchmark.
 
 ## Proposed next architecture: rebuilding and live views
 
@@ -235,7 +237,8 @@ introducing application-specific business code.
   `tests/integration/consumer-postgres-recovery.test.ts`,
   `tests/integration/replay-coordinator.test.ts`.
 - Bounded replay transaction: `tests/unit/projection-batch.test.ts`,
-  `tests/integration/projection-transaction.test.ts` (integration pending).
+  `tests/integration/projection-transaction.test.ts`. See
+  [validation results](reliability-evidence.md).
 - Complete historical rebuild worker and live API: proposed; test before
   making guarantee claims.
 - Measurements: [benchmark methodology](benchmarks.md).
