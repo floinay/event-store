@@ -55,9 +55,9 @@ SIGKILL at the named crash boundary. All eight selected cases passed:
 
 The fixture-and-test command took 392.16 seconds, including first-use
 container setup and consumer group recovery. This is a test-run duration,
-not a recovery-time SLO. The underlying Kafka runner still processes a
-single record per database transaction; the SIGKILL results do not yet
-test a Kafka worker using the new batched API.
+not a recovery-time SLO. At the tested revision the underlying Kafka runner processed a single
+record per database transaction; those SIGKILL results do not validate
+the subsequently added opt-in batched Kafka replay worker.
 
 The selected tests left the original Docker resources intact. The temporary
 test containers, volumes and networks created by this run were gone after

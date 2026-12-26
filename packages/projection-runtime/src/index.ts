@@ -149,6 +149,9 @@ export class ProjectionGapError extends Error {
 export class ProjectionIntegrityError extends Error {
   readonly code = "event_integrity";
 }
+export class ProjectionGenerationError extends Error {
+  readonly code = "projection_generation_not_building";
+}
 export class ProjectionRetentionError extends Error {
   readonly code = "projection_rebuild_required";
 }
@@ -338,6 +341,21 @@ export class ProjectionCheckpointStore {
     private readonly identity: ProjectionIdentity,
   ) {}
 
+  get projectionIdentity(): ProjectionIdentity {
+    return this.identity;
+  }
+
+  async assertBuildingGeneration(): Promise<void> {
+    const result = await this.pool.query<{ status: string }>(
+      "SELECT status FROM projection_runtime.generations WHERE projection_name=$1 AND generation_id=$2",
+      [this.identity.name, this.identity.generationId],
+    );
+    if (result.rows[0]?.status !== "building")
+      throw new ProjectionGenerationError(
+        "replay requires a building generation",
+      );
+  }
+
   async nextOffset(
     topic: string,
     partition: number,
@@ -355,6 +373,7 @@ export class ProjectionCheckpointStore {
     topic: string,
     partition: number,
     lowWatermark: bigint,
+    options: { requireReplayBeginning?: boolean } = {},
   ): Promise<bigint> {
     const existing = await this.nextOffset(topic, partition);
     if (existing !== undefined) {
@@ -364,6 +383,10 @@ export class ProjectionCheckpointStore {
         );
       return existing;
     }
+    if (options.requireReplayBeginning && lowWatermark !== 0n)
+      throw new ProjectionRetentionError(
+        `cannot initialize replay checkpoint: beginning of topic is no longer retained (low watermark ${lowWatermark})`,
+      );
     await this.pool.query(
       `INSERT INTO projection_runtime.checkpoints(projection_name,generation_id,topic_name,partition_no,next_offset,updated_at)
        VALUES ($1,$2,$3,$4,$5,clock_timestamp()) ON CONFLICT DO NOTHING`,
@@ -381,11 +404,15 @@ export class ProjectionCheckpointStore {
 
 export interface ProjectionProcessOptions {
   allowReadCommittedOffsetGap?: boolean;
+  /** Replay writers must not mutate an active or retired generation. */
+  requireBuildingGeneration?: boolean;
   transactionTimeoutMs?: number;
   abortSignal?: AbortSignal;
 }
 
 export interface ProjectionBatchOptions {
+  /** Replay writers must not mutate an active or retired generation. */
+  requireBuildingGeneration?: boolean;
   /** Default 128; cannot exceed 1,000 records per transaction. */
   maxRecords?: number;
   transactionTimeoutMs?: number;
@@ -460,6 +487,9 @@ export class ProjectionTransactionRunner {
       records,
       apply,
       {
+        ...(options.requireBuildingGeneration === undefined
+          ? {}
+          : { requireBuildingGeneration: options.requireBuildingGeneration }),
         ...(options.transactionTimeoutMs === undefined
           ? {}
           : { transactionTimeoutMs: options.transactionTimeoutMs }),
@@ -573,6 +603,19 @@ export class ProjectionTransactionRunner {
           "SELECT set_config('transaction_timeout', $1, true)",
           [`${options.transactionTimeoutMs}ms`],
         );
+      if (options.requireBuildingGeneration) {
+        // SHARE locks the generation row against status changes while allowing
+        // different replay partitions to commit independently.
+        const generation = await client.query<{ status: string }>(
+          "SELECT status FROM projection_runtime.generations WHERE projection_name=$1 AND generation_id=$2 FOR SHARE",
+          [this.identity.name, this.identity.generationId],
+        );
+        if (generation.rows[0]?.status !== "building")
+          throw new ProjectionGenerationError(
+            "replay requires a building generation",
+          );
+        assertNotRebalanced();
+      }
       const checkpoint = await client.query<{ next_offset: string }>(
         `SELECT next_offset FROM projection_runtime.checkpoints WHERE projection_name=$1 AND generation_id=$2 AND topic_name=$3 AND partition_no=$4 FOR UPDATE`,
         [
@@ -752,3 +795,4 @@ export class OrderedProjectionConsumer {
 
 export { KafkaProjectionRunner } from "./kafka.js";
 export type { KafkaProjectionConfig } from "./kafka.js";
+export type { KafkaReplayBatchOptions } from "./replay-batching.js";

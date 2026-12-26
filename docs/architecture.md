@@ -87,8 +87,9 @@ The projection transaction runner now exposes
 [`processBatch(records, apply, options)`](../packages/projection-runtime/src/index.ts)
 for replay workers. It shares envelope validation, inbox deduplication,
 upcasting and transaction/abort handling with single-record `process()`.
-The existing live [Kafka adapter](../packages/projection-runtime/src/kafka.ts)
-still calls `process()`; it has not been switched to batch consumption.
+The live [Kafka adapter](../packages/projection-runtime/src/kafka.ts)
+still calls `process()` by default. Its explicit `replayBatch` option now
+uses the bounded batch path for eligible records on a dedicated replay topic.
 
 ```mermaid
 sequenceDiagram
@@ -166,6 +167,101 @@ also passed. See [reliability evidence](reliability-evidence.md) for exact
 revision, environment and limits. No throughput improvement is claimed
 without a comparative benchmark.
 
+### Kafka replay worker mode
+
+[`KafkaProjectionRunner`](../packages/projection-runtime/src/kafka.ts) uses
+the same read-committed consumer, existing assignment alignment, heartbeat
+and revocation handling for both modes. Its
+[replay-batching helpers](../packages/projection-runtime/src/replay-batching.ts)
+select a dense prefix at the durable checkpoint; **they never treat an
+allocated Event Store event number, Kafka high watermark or a missing
+physical offset as proof of historical completeness**.
+
+```mermaid
+flowchart TD
+    A[Read-committed Kafka eachBatch] --> B[Read durable partition checkpoint]
+    B --> C{Record offset}
+    C -->|Below checkpoint| DUP[Resolve already committed record]
+    C -->|Ahead| GAP[Existing low-watermark check and reseek proof]
+    GAP --> ONE[Individual transaction]
+    C -->|Equal| D{Opt-in and dense prefix of at least two}
+    D -->|No| ONE
+    D -->|Yes| E[Lock building generation and checkpoint]
+    E --> F[Atomic inbox and read-model batch]
+    F -->|Commit| ACK[Commit durable next Kafka offset]
+    F -->|Ordinary processing error| RETRY[Re-read checkpoint and disable batching for this fetched batch]
+    RETRY --> ONE
+    F -->|Crash, revocation or invalid generation| STOP[Stop processing]
+    ONE -->|Commit| ACK
+    ONE -->|Repeated business failure| DLQ[Existing bounded retry and pause flow]
+    ACK -->|Transport commit fails| RESUME[Retry commit; resume from durable checkpoint]
+    ACK -->|Success| B
+```
+
+- Only dense records from the current Kafka partition are submitted together.
+  The configurable count limit is 128 by default, at most 1,000. The sum of
+  key and value bytes is bounded by 16 MiB by default, at most 64 MiB;
+  headers are not included. A missing key/value, gap or over-budget record
+  remains on the existing individual-record path. One oversized message
+  therefore does not become a multi-record transaction.
+- On first use the replay checkpoint must begin at physical offset 0. If
+  retention has already removed the beginning of that dedicated topic,
+  initialization fails rather than silently truncating the new generation.
+  Existing checkpoints are still checked against the current low watermark.
+- Replay startup requires matching runner/checkpoint identities and a
+  building generation. Both batch and individual replay transactions lock
+  the generation row `FOR SHARE`, recheck its status, then lock the
+  partition checkpoint. Different partitions can hold shared generation
+  locks concurrently. A status update cannot race an in-flight replay
+  transaction; the next attempted write refuses a non-building generation.
+  The application must route all model writes by generation.
+- An ordinary processing failure does not identify a particular poison event.
+  The adapter restarts from the durable checkpoint and handles the rest of
+  that fetched batch through individual retries, failure reporting and
+  partition pause. This also handles an indeterminate database-commit
+  response: committed records are skipped/deduplicated. Offset-commit
+  failures use the existing retry boundary **after** the durable commit, never
+  the business-event DLQ.
+- A read-committed control/aborted-record gap is still handled by the original
+  low-watermark/reseek proof followed by an individual transaction. No batch
+  crosses a gap. This is not a global ordering guarantee across partitions.
+
+Usage on a dedicated replay topic and group, after creating the building
+generation with the existing coordinator:
+
+```ts
+const worker = new KafkaProjectionRunner(
+  {
+    brokers,
+    topic: replayTopicName(replayId),
+    groupId: replayGroupId,
+    replayBatch: { maxRecords: 128, maxPayloadBytes: 16 * 1024 * 1024 },
+  },
+  new ProjectionTransactionRunner(pool, identity, transform),
+  apply,
+  new ProjectionCheckpointStore(pool, identity),
+  new ProjectionFailureReporter(pool, identity),
+);
+const consumer = await worker.start();
+// Disconnect this replay consumer when the workflow hands off or fails.
+```
+
+Use a unique replay topic and group for each rebuild run. Never reuse a topic
+name with different contents under the same generation/checkpoint. Projection
+handlers must restrict their transactional model writes to this generation.
+Read-model barrier recording/reconciliation and activation are not performed
+by this worker; the coordinator's independent verification remains necessary.
+A building-generation write lock alone does not prove an atomic online
+catch-up/switch, or that the coordinator's verification snapshot remains valid.
+
+See the [batch selection and failure-routing unit tests](../tests/unit/replay-batching.test.ts)
+and [Kafka adapter integration test](../tests/integration/kafka-replay-batch.test.ts).
+The integration test uses synthetic preloaded records, a failed batch,
+an actual aborted transaction gap, simulated termination after a committed
+batch, then restart. It is distinct from the existing eight-case single-record
+SIGKILL test; see [reliability evidence](reliability-evidence.md) for the
+exact revisions that have been exercised.
+
 ## Proposed next architecture: rebuilding and live views
 
 The runtime includes inboxes, checkpoints, schema upcasting, generation records
@@ -201,8 +297,8 @@ flowchart LR
   replay tooling uses a dedicated connector and partition barriers.
 - Make replay deterministic; use bounded transactional batches. A failed batch
   must not expose partial read-model state or advance its checkpoint. The
-  batch transaction primitive above implements that boundary; the replay
-  worker must still connect it to the historical feed.
+  batch transaction primitive and opt-in Kafka replay worker above implement
+  that boundary when consuming a dedicated replay topic.
 - Continue to ingest live changes while a replacement generation builds. Define
   how history/live overlap is deduplicated and how catch-up is verified.
 - Do not switch the active generation until it is complete and consistent; retain
@@ -239,6 +335,8 @@ introducing application-specific business code.
 - Bounded replay transaction: `tests/unit/projection-batch.test.ts`,
   `tests/integration/projection-transaction.test.ts`. See
   [validation results](reliability-evidence.md).
-- Complete historical rebuild worker and live API: proposed; test before
+- Kafka replay worker mode: `tests/unit/replay-batching.test.ts`,
+  `tests/integration/kafka-replay-batch.test.ts`.
+- Complete online historical rebuild/cutover and live API: proposed; test before
   making guarantee claims.
 - Measurements: [benchmark methodology](benchmarks.md).

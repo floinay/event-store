@@ -1,5 +1,6 @@
 import { KafkaJS } from "@confluentinc/kafka-javascript";
 import type {
+  ConsumedRecord,
   ProjectionCrashBarrier,
   ProjectionCheckpointStore,
   ProjectionFailureReporter,
@@ -8,10 +9,17 @@ import type {
   ProjectionTransactionRunner,
 } from "./index.js";
 import {
-  ProjectionCrashError,
+  ProjectionGenerationError,
   ProjectionRebalanceError,
   projectionRetryDelaysMs,
 } from "./index.js";
+import {
+  isProjectionControlError,
+  replayBatchLimits,
+  selectReplayBatch,
+  tryReplayBatch,
+  type KafkaReplayBatchOptions,
+} from "./replay-batching.js";
 
 export interface KafkaProjectionConfig {
   brokers: string[];
@@ -19,6 +27,28 @@ export interface KafkaProjectionConfig {
   topic: string;
   /** Override only when a deployment needs a compatible group assignor. */
   partitionAssignors?: KafkaJS.PartitionAssignors[];
+  /** Opt-in bounded replay batches for a dedicated topic and building generation. */
+  replayBatch?: KafkaReplayBatchOptions;
+}
+
+function toConsumedRecord(
+  topic: string,
+  partition: number,
+  message: KafkaJS.KafkaMessage,
+): ConsumedRecord {
+  return {
+    topic,
+    partition,
+    offset: BigInt(message.offset),
+    key: message.key?.toString() ?? "",
+    headers: Object.fromEntries(
+      Object.entries(message.headers ?? {}).map(([key, value]) => [
+        key,
+        Array.isArray(value) ? value[0]?.toString() : value?.toString(),
+      ]),
+    ),
+    value: message.value ?? Buffer.alloc(0),
+  };
 }
 
 function rawEnvelope(value: Buffer | null): unknown {
@@ -95,6 +125,22 @@ export class KafkaProjectionRunner {
   ) {}
 
   async start(): Promise<KafkaJS.Consumer> {
+    const replayLimits =
+      this.config.replayBatch === undefined
+        ? undefined
+        : replayBatchLimits(this.config.replayBatch);
+    if (replayLimits !== undefined) {
+      const runner = this.transactionRunner.projectionIdentity;
+      const checkpoint = this.checkpointStore.projectionIdentity;
+      if (
+        runner.name !== checkpoint.name ||
+        runner.generationId !== checkpoint.generationId
+      )
+        throw new ProjectionGenerationError(
+          "replay runner and checkpoint identity must match",
+        );
+      await this.checkpointStore.assertBuildingGeneration();
+    }
     const lifecycleAbort = new AbortController();
     const kafka = new KafkaJS.Kafka({
       kafkaJS: { brokers: this.config.brokers },
@@ -178,6 +224,7 @@ export class KafkaProjectionRunner {
               assignment.topic,
               assignment.partition,
               BigInt(low),
+              { requireReplayBeginning: replayLimits !== undefined },
             );
             await bootstrap.commitOffsets([
               {
@@ -188,6 +235,12 @@ export class KafkaProjectionRunner {
             ]);
           }),
       );
+    } catch (error) {
+      // A replay whose retained prefix has disappeared must fail startup
+      // without leaving our producer or admin clients connected.
+      await producer.disconnect().catch(() => undefined);
+      await admin.disconnect().catch(() => undefined);
+      throw error;
     } finally {
       await bootstrap.disconnect().catch(() => undefined);
     }
@@ -224,6 +277,7 @@ export class KafkaProjectionRunner {
         assignment.topic,
         assignment.partition,
         BigInt(low),
+        { requireReplayBeginning: replayLimits !== undefined },
       );
       expectedOffsets.set(
         `${assignment.topic}/${assignment.partition}`,
@@ -283,25 +337,52 @@ export class KafkaProjectionRunner {
         // run a handler, so discarding it lets the post-seek batch resume at
         // the authoritative offset without manufacturing a rebalance error.
         if (!isRunning() || isStale()) return;
-        messageLoop: for (const message of batch.messages) {
+        const withAssignment = async <T>(
+          work: (signal: AbortSignal) => Promise<T>,
+        ): Promise<T> => {
           assertCurrentAssignment();
-          await this.crashBarrier?.hit("after_kafka_poll");
-          const missingKeyOrValue =
-            message.key === null || message.value === null;
-          const headers = Object.fromEntries(
-            Object.entries(message.headers ?? {}).map(([key, value]) => [
-              key,
-              Array.isArray(value) ? value[0]?.toString() : value?.toString(),
-            ]),
-          );
-          const record = {
-            topic,
-            partition,
-            offset: BigInt(message.offset),
-            key: message.key?.toString() ?? "",
-            headers,
-            value: message.value ?? Buffer.alloc(0),
-          };
+          const assignmentAbort = new AbortController();
+          const assignmentWatcher = setInterval(() => {
+            if (lifecycleAbort.signal.aborted || !isRunning() || isStale())
+              assignmentAbort.abort();
+          }, 50);
+          return withHeartbeats(
+            () => work(assignmentAbort.signal),
+            heartbeat,
+          ).finally(() => clearInterval(assignmentWatcher));
+        };
+        const commitProcessed = async (
+          nextOffset: bigint,
+          messages: readonly KafkaJS.KafkaMessage[],
+        ): Promise<void> => {
+          let failure: unknown;
+          for (const commitDelay of projectionRetryDelaysMs) {
+            assertCurrentAssignment();
+            try {
+              await this.crashBarrier?.hit("before_kafka_offset_commit");
+              await consumer.commitOffsets([
+                { topic, partition, offset: nextOffset.toString() },
+              ]);
+              expectedOffsets.set(`${topic}/${partition}`, nextOffset);
+              for (const message of messages) resolveOffset(message.offset);
+              await this.crashBarrier?.hit("after_kafka_offset_commit");
+              return;
+            } catch (error) {
+              if (isProjectionControlError(error)) throw error;
+              failure = error;
+              await withHeartbeats(
+                () => wait(commitDelay, lifecycleAbort.signal),
+                heartbeat,
+              );
+            }
+          }
+          // DB progress is durable even if every transport commit failed.
+          throw failure;
+        };
+        const observe = (
+          message: KafkaJS.KafkaMessage,
+          record: ConsumedRecord,
+        ): void => {
           this.metrics?.observeConsumerRecordLag(
             BigInt(batch.highWatermark) - record.offset,
           );
@@ -315,6 +396,20 @@ export class KafkaProjectionRunner {
             this.metrics?.observeConsumerEventAge(
               (envelope as { recordedAt: string }).recordedAt,
             );
+        };
+        let batchingDisabled = false;
+        messageLoop: for (
+          let messageIndex = 0;
+          messageIndex < batch.messages.length;
+          messageIndex++
+        ) {
+          const message = batch.messages[messageIndex]!;
+          assertCurrentAssignment();
+          await this.crashBarrier?.hit("after_kafka_poll");
+          const missingKeyOrValue =
+            message.key === null || message.value === null;
+          const record = toConsumedRecord(topic, partition, message);
+          observe(message, record);
           if (expectedOffsets.get(`${topic}/${partition}`) === undefined)
             await alignAssignment();
           const persistedOffset = await this.checkpointStore.nextOffset(
@@ -359,36 +454,70 @@ export class KafkaProjectionRunner {
             }
             readCommittedGapAttempts.delete(attempt);
           }
+          if (
+            replayLimits !== undefined &&
+            !batchingDisabled &&
+            record.offset === expected
+          ) {
+            const selected = selectReplayBatch(
+              batch.messages,
+              messageIndex,
+              expected,
+              replayLimits,
+            );
+            if (selected.length > 1) {
+              const records = selected.map((item) =>
+                toConsumedRecord(topic, partition, item),
+              );
+              for (let index = 1; index < selected.length; index++) {
+                assertCurrentAssignment();
+                await this.crashBarrier?.hit("after_kafka_poll");
+                observe(selected[index]!, records[index]!);
+              }
+              const outcome = await tryReplayBatch(
+                records,
+                (items) =>
+                  withAssignment((signal) =>
+                    this.transactionRunner.processBatch(items, this.apply, {
+                      maxRecords: replayLimits.maxRecords,
+                      requireBuildingGeneration: true,
+                      transactionTimeoutMs: 10_000,
+                      abortSignal: signal,
+                    }),
+                  ),
+                (nextOffset) => commitProcessed(nextOffset, selected),
+              );
+              if (outcome === "committed") {
+                messageIndex += selected.length - 1;
+                continue messageLoop;
+              }
+              // A non-control batch failure is not a poison record. Re-read
+              // durable progress (the DB commit may have succeeded but its
+              // response was lost) and isolate this fetched batch's failures
+              // using the original bounded individual retry/DLQ path.
+              batchingDisabled = true;
+              messageIndex -= 1;
+              continue messageLoop;
+            }
+          }
           let failure: unknown;
           for (const delay of projectionRetryDelaysMs) {
             assertCurrentAssignment();
             try {
               if (missingKeyOrValue)
                 throw new Error("Kafka event record requires a key and value");
-              const assignmentAbort = new AbortController();
-              const assignmentWatcher = setInterval(() => {
-                if (lifecycleAbort.signal.aborted || !isRunning() || isStale())
-                  assignmentAbort.abort();
-              }, 50);
-              await withHeartbeats(
-                () =>
-                  this.transactionRunner.process(record, this.apply, {
-                    allowReadCommittedOffsetGap: record.offset > expected,
-                    transactionTimeoutMs: 10_000,
-                    abortSignal: assignmentAbort.signal,
-                  }),
-                heartbeat,
-              ).finally(() => clearInterval(assignmentWatcher));
+              await withAssignment((signal) =>
+                this.transactionRunner.process(record, this.apply, {
+                  allowReadCommittedOffsetGap: record.offset > expected,
+                  requireBuildingGeneration: replayLimits !== undefined,
+                  transactionTimeoutMs: 10_000,
+                  abortSignal: signal,
+                }),
+              );
             } catch (error) {
-              // A revoked assignment must return to Kafka immediately.
-              // TransactionRunner has already aborted and discarded its
-              // PostgreSQL session for a handler timeout, so it is safe to
-              // route that timeout through the normal bounded poison path.
-              if (
-                error instanceof ProjectionCrashError ||
-                error instanceof ProjectionRebalanceError
-              )
-                throw error;
+              // A revoked assignment, deliberate crash or retired replay
+              // generation must stop the processing path, not poison a record.
+              if (isProjectionControlError(error)) throw error;
               failure = error;
               await withHeartbeats(
                 () => wait(delay, lifecycleAbort.signal),
@@ -396,37 +525,8 @@ export class KafkaProjectionRunner {
               );
               continue;
             }
-            for (const commitDelay of projectionRetryDelaysMs) {
-              assertCurrentAssignment();
-              try {
-                await this.crashBarrier?.hit("before_kafka_offset_commit");
-                await consumer.commitOffsets([
-                  {
-                    topic,
-                    partition,
-                    offset: (BigInt(message.offset) + 1n).toString(),
-                  },
-                ]);
-                expectedOffsets.set(
-                  `${topic}/${partition}`,
-                  BigInt(message.offset) + 1n,
-                );
-                resolveOffset(message.offset);
-                await this.crashBarrier?.hit("after_kafka_offset_commit");
-                continue messageLoop;
-              } catch (commitError) {
-                if (commitError instanceof ProjectionCrashError)
-                  throw commitError;
-                failure = commitError;
-                await withHeartbeats(
-                  () => wait(commitDelay, lifecycleAbort.signal),
-                  heartbeat,
-                );
-              }
-            }
-            // The DB checkpoint is durable. Retrying this record as a duplicate is
-            // safe; it must never be classified as a poisoned business event.
-            throw failure;
+            await commitProcessed(record.offset + 1n, [message]);
+            continue messageLoop;
           }
           try {
             const envelope = rawEnvelope(message.value);

@@ -9,6 +9,7 @@ import {
   type StoredEvent,
 } from "@event-store/contracts";
 import {
+  ProjectionGenerationError,
   ProjectionGapError,
   ProjectionIntegrityError,
   ProjectionMetrics,
@@ -62,6 +63,7 @@ function record(event: StoredEvent, offset: bigint): ConsumedRecord {
 // SQL statements are recognized narrowly so unknown queries fail the test.
 class TransactionDouble extends EventEmitter {
   checkpoint: string | undefined = "0";
+  generationStatus = "building";
   inbox = new Map<string, string>();
   model: string[] = [];
   commands: string[] = [];
@@ -112,6 +114,11 @@ class TransactionDouble extends EventEmitter {
       this.commands.push("rollback");
       this.pending = undefined;
       return { rows: [] };
+    }
+    if (sql.startsWith("SELECT status")) {
+      this.commands.push("lock-generation");
+      expect(sql).toContain("FOR SHARE");
+      return { rows: [{ status: this.generationStatus }] };
     }
     if (sql.startsWith("SELECT next_offset")) {
       this.commands.push("lock-checkpoint");
@@ -255,6 +262,30 @@ describe("bounded projection batch", () => {
     expect(db.checkpoint).toBe("0");
     expect(db.model).toEqual([]);
     expect(db.inbox.size).toBe(0);
+  });
+
+  it("locks a building generation before replay writes and refuses a retired generation", async () => {
+    const { db, runner } = setup();
+    const a = record(event(1), 0n);
+    const b = record(event(2), 1n);
+    const apply = async () => undefined;
+    db.generationStatus = "active";
+    await expect(
+      runner.processBatch([a, b], apply, { requireBuildingGeneration: true }),
+    ).rejects.toBeInstanceOf(ProjectionGenerationError);
+    expect(db.commands).toEqual(["begin", "lock-generation", "rollback"]);
+    expect(db.checkpoint).toBe("0");
+    db.generationStatus = "building";
+    await expect(
+      runner.processBatch([a, b], apply, { requireBuildingGeneration: true }),
+    ).resolves.toMatchObject({ nextOffset: 2n });
+    db.generationStatus = "retired";
+    await expect(
+      runner.process(record(event(3), 2n), apply, {
+        requireBuildingGeneration: true,
+      }),
+    ).rejects.toBeInstanceOf(ProjectionGenerationError);
+    expect(db.checkpoint).toBe("2");
   });
 
   it("refuses uninitialized or gapped durable checkpoints", async () => {
