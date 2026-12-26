@@ -19,6 +19,11 @@ events to a Kafka consumer within a practical latency budget.
 
 ## Design
 
+See the [architecture and guarantees](docs/architecture.md) for sequence
+diagrams, failure boundaries and the planned rebuild/SSE demonstration.
+The [benchmark methodology](docs/benchmarks.md) distinguishes the measured
+transport span from projection and browser latency.
+
 ```text
 gRPC client
     │ append (idempotency + expected revision)
@@ -59,6 +64,12 @@ that proof.
   diagrams alone.
 - The latency probe measures the meaningful span: SQL commit completion to a
   `read_committed` Kafka consumer receipt.
+
+## Synthetic inventory demo
+
+Run `npm run demo:inventory` after installing the dependencies to exercise the
+public aggregate and projection transformation APIs without Docker. See the
+[example](examples/inventory/README.md) for its explicit in-memory limitations.
 
 ## Tests
 

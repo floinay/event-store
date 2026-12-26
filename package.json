@@ -25,7 +25,8 @@
     "reconcile": "npm run build && node tools/reconcile/dist/index.js",
     "pitr:verify": "npm run build && node tools/pitr-verify/dist/index.js",
     "replay:connector": "npm run build && node tools/replay/dist/index.js",
-    "benchmark": "npm run build && node tools/benchmark/dist/index.js"
+    "benchmark": "npm run build && node tools/benchmark/dist/index.js",
+    "demo:inventory": "npm run build && node examples/inventory/dist/demo.js"
   },
   "devDependencies": {
     "@confluentinc/kafka-javascript": "1.10.0",
