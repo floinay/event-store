@@ -79,3 +79,53 @@ test cleanup. No other Docker resources were stopped or pruned.
   no dependency changes or audit remediations were made in this run. Review
   actual production reachability and update dependencies before public
   release; the audit counts are specific to this lockfile and scan.
+
+## Opt-in Kafka replay adapter integration, 2026-12-27
+
+Tested commit: `b50a72e99be7a447cf594b4e4b6447714ce75bbe` (clean
+checkout). Reused the same isolated Apple Silicon macOS development
+environment, Docker 29.7.2 Linux/aarch64, Node v24.13.1/npm 11.8.0 and the
+PostgreSQL, Kafka and Debezium fixture versions listed above. The earlier
+`npm ci` installation was reused; the lockfile was unchanged.
+
+```bash
+npm run build
+RUN_INTEGRATION=true ./node_modules/.bin/vitest run --no-file-parallelism \
+  tests/integration/kafka-replay-batch.test.ts --reporter=verbose
+```
+
+**Result: 1 selected test passed, zero failures.** The scenario took
+19.339 seconds; the full command took 66.24 seconds including fixture
+startup. These durations are not throughput or production latency metrics.
+
+The [test](../tests/integration/kafka-replay-batch.test.ts) exercised the
+actual opt-in Kafka adapter against a dedicated one-partition test topic
+with two 32-event waves and an intervening aborted Kafka transaction:
+
+- Verified that the real consumer called `processBatch()`.
+- Injected a failure in a later batch handler after a read-model insert.
+  Batch rollback followed by individual-record fallback produced the first
+  32 expected rows exactly once and in order.
+- Created a real physical offset gap using an aborted Kafka transaction.
+  The read-committed adapter processed subsequent visible records without
+  delivering the aborted event.
+- Injected a simulated process-termination error after a committed replay
+  batch; restarted using the same generation and group, verifying durable
+  checkpoint advancement and exactly the 64 expected records in order.
+- Verified zero recorded poison failures and that the generation remained
+  building. Retired it only in the test database and verified that the
+  replay worker refused startup thereafter.
+
+The original Docker containers, volumes and networks were unchanged, and
+the temporary fixture resources were removed by test cleanup. This is an
+integration test of batch processing and restart; the injected termination
+is not a real SIGKILL and does not replace a future process-crash test of
+the batched adapter. The earlier eight-case SIGKILL suite ran against
+`ca15e188`, before this adapter refactor; it was not rerun for
+`b50a72e`. The full cloud test command at `b50a72e` passed 77 tests with
+104 integration/performance tests skipped; build, lint, formatting and
+JSON schema compatibility also passed.
+
+No replay generation was activated in a live system. This scenario does
+not establish a verified 24-partition historical fold, online cutover,
+snapshot/SSE guarantees or batch-throughput improvements.

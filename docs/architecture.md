@@ -258,9 +258,10 @@ See the [batch selection and failure-routing unit tests](../tests/unit/replay-ba
 and [Kafka adapter integration test](../tests/integration/kafka-replay-batch.test.ts).
 The integration test uses synthetic preloaded records, a failed batch,
 an actual aborted transaction gap, simulated termination after a committed
-batch, then restart. It is distinct from the existing eight-case single-record
-SIGKILL test; see [reliability evidence](reliability-evidence.md) for the
-exact revisions that have been exercised.
+batch, then restart. It passed on the tested replay adapter revision. It is
+distinct from the earlier eight-case single-record SIGKILL test; see
+[reliability evidence](reliability-evidence.md) for the exact revisions and
+limitations.
 
 ## Proposed next architecture: rebuilding and live views
 
