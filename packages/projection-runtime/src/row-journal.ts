@@ -195,7 +195,21 @@ export async function updateProjectionRows(
     checked.length === 0 ? binding : [...binding, checked.length],
   );
   const latest = rows[0]!.revision;
-  if (checked.length !== 0) {
+  if (checked.length === 1) {
+    const mutation = checked[0]!;
+    // Fast path for the common single-row projection: keep one SQL round
+    // trip without serializing/parsing a JSON mutation array.
+    const changeSql =
+      mutation.kind === "upsert"
+        ? `INSERT INTO projection_runtime.row_values(projection_name,generation_id,scope_key,entity_id,revision,state) VALUES ($1,$2,$3,$4,$5,$7::jsonb) ON CONFLICT(projection_name,generation_id,scope_key,entity_id) DO UPDATE SET revision=EXCLUDED.revision,state=EXCLUDED.state RETURNING 1`
+        : `DELETE FROM projection_runtime.row_values WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 AND entity_id=$4 RETURNING 1`;
+    const written = await client.query(
+      `WITH changed AS (${changeSql}) INSERT INTO projection_runtime.row_journal(projection_name,generation_id,scope_key,entity_id,revision,kind,state) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+      [...binding, mutation.entityId, latest, mutation.kind, mutation.json],
+    );
+    if (written.rowCount !== 1)
+      throw new Error("incomplete row journal mutation");
+  } else if (checked.length !== 0) {
     const start = (BigInt(latest) - BigInt(checked.length)).toString();
     // A binding is locked and entity IDs in this batch are unique. The
     // upserts/deletes below therefore touch disjoint keys. Ordinality fixes
