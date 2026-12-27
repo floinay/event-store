@@ -420,3 +420,10 @@ projection runner with synthetic events and a disposable local database.
 The real [executable smoke test](../tests/integration/inventory-feed-demo.test.ts)
 validated snapshot, stream and reconnect through the built demo process,
 with its exact revision recorded in [reliability evidence](reliability-evidence.md).
+
+## Incremental row collections
+
+The [row collection architecture](row-collections.md) extends the bounded
+whole-scope feed with incremental row journals, tombstones, stable snapshot
+pages and multiplexed per-binding SSE. It remains a generic public reference,
+not a collection of application-specific read schemas.

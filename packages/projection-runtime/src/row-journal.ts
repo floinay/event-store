@@ -1,0 +1,426 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { Pool, PoolClient } from "pg";
+import type { ProjectionIdentity } from "./index.js";
+
+export type RowMutation =
+  | { entityId: string; kind: "upsert"; state: unknown }
+  | { entityId: string; kind: "delete" };
+export interface CollectionRow {
+  entityId: string;
+  revision: string;
+  state: unknown;
+}
+export type RowChange = RowMutation & { revision: string; cursor: string };
+export type RowChangePage =
+  | { type: "changes"; changes: RowChange[] }
+  | { type: "resync" };
+export interface RowSnapshotPage {
+  snapshotId: string;
+  cursor: string;
+  revision: string;
+  rows: CollectionRow[];
+  nextAfter?: string;
+}
+export interface RowSnapshotOptions {
+  maxRows?: number;
+  maxSnapshotBytes?: number;
+  ttlMs?: number;
+  maxSnapshots?: number;
+}
+export interface RowJournalPolicy {
+  retainedChanges?: number;
+  hardLimit?: number;
+}
+const rowBytes = 64 * 1024;
+const maxPage = 50;
+const maxMutations = 100;
+function bounded(
+  value: number,
+  min: number,
+  max: number,
+  label: string,
+): number {
+  if (!Number.isSafeInteger(value) || value < min || value > max)
+    throw new RangeError(`${label} must be ${min}..${max}`);
+  return value;
+}
+function assertKey(value: string, label: string): void {
+  if (
+    typeof value !== "string" ||
+    value.length < 1 ||
+    value.length > 256 ||
+    [...value].some((c) => c.charCodeAt(0) < 32)
+  )
+    throw new Error(`invalid ${label}`);
+}
+function bindingHash(name: string, scope: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify(["rows", name, scope]))
+    .digest("hex");
+}
+function makeCursor(
+  name: string,
+  scope: string,
+  generation: string,
+  revision: string,
+): string {
+  return `${bindingHash(name, scope)}.${generation}.${revision}`;
+}
+function parseCursor(
+  name: string,
+  scope: string,
+  cursor: string,
+): { generation: string; revision: bigint } | undefined {
+  if (typeof cursor !== "string") return;
+  const match =
+    /^([a-f0-9]{64})\.([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\.(0|[1-9][0-9]{0,18})$/.exec(
+      cursor,
+    );
+  if (!match || match[1] !== bindingHash(name, scope)) return;
+  const revision = BigInt(match[3]!);
+  if (revision > 9223372036854775807n) return;
+  return { generation: match[2]!, revision };
+}
+const bindingArgs = (identity: ProjectionIdentity, scope: string) =>
+  [identity.name, identity.generationId, scope] as const;
+function journalPolicy(policy: RowJournalPolicy): {
+  retainedChanges: number;
+  hardLimit: number;
+} {
+  const retainedChanges = bounded(
+    policy.retainedChanges ?? 1000,
+    1,
+    100_000,
+    "retainedChanges",
+  );
+  return {
+    retainedChanges,
+    hardLimit: bounded(
+      policy.hardLimit ?? Math.max(4 * retainedChanges, 1000),
+      retainedChanges,
+      1_000_000,
+      "hardLimit",
+    ),
+  };
+}
+/** Fence generation first, then serialize writers and snapshot creation for
+ * the same binding. The callback derives incremental updates under this lock. */
+async function lockBinding(
+  client: PoolClient,
+  identity: ProjectionIdentity,
+  scope: string,
+  activeOnly = false,
+): Promise<void> {
+  assertKey(scope, "scope");
+  const generation = await client.query<{ status: string }>(
+    "SELECT status FROM projection_runtime.generations WHERE projection_name=$1 AND generation_id=$2 FOR SHARE",
+    [identity.name, identity.generationId],
+  );
+  if (
+    !(activeOnly ? ["active"] : ["active", "building"]).includes(
+      generation.rows[0]?.status ?? "",
+    )
+  )
+    throw new Error("row collection generation unavailable");
+  await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+    JSON.stringify(["rows", ...bindingArgs(identity, scope)]),
+  ]);
+  await client.query(
+    "INSERT INTO projection_runtime.row_heads(projection_name,generation_id,scope_key) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+    [...bindingArgs(identity, scope)],
+  );
+}
+/** Expire stale snapshot leases, pin retained changes for current leases, and
+ * advance the durable floor only across a bounded contiguous deleted prefix.
+ * High write volume invalidates leases older than the hard revision limit. */
+async function pruneLocked(
+  client: PoolClient,
+  identity: ProjectionIdentity,
+  scope: string,
+  revision: string,
+  policy: RowJournalPolicy,
+): Promise<void> {
+  const { retainedChanges, hardLimit } = journalPolicy(policy);
+  const args = [...bindingArgs(identity, scope), revision, hardLimit];
+  await client.query(
+    `DELETE FROM projection_runtime.row_snapshots WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 AND (expires_at<=clock_timestamp() OR revision<$4::bigint-$5::bigint)`,
+    args,
+  );
+  const { rows } = await client.query<{ floor: string }>(
+    `SELECT LEAST(GREATEST($4::bigint-$5::bigint,0),COALESCE(MIN(revision),$4::bigint))::text AS floor FROM projection_runtime.row_snapshots WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3`,
+    [...bindingArgs(identity, scope), revision, retainedChanges],
+  );
+  // Journal deletions and floor update share this transaction. The bounded
+  // chunk avoids turning expiry of a busy snapshot into one huge DELETE.
+  await client.query(
+    `WITH doomed AS (SELECT revision FROM projection_runtime.row_journal WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 AND revision<=$4::bigint ORDER BY revision LIMIT 1000), removed AS (DELETE FROM projection_runtime.row_journal j USING doomed d WHERE j.projection_name=$1 AND j.generation_id=$2 AND j.scope_key=$3 AND j.revision=d.revision RETURNING j.revision) UPDATE projection_runtime.row_heads SET floor=GREATEST(floor,COALESCE((SELECT MAX(revision) FROM removed),floor)) WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3`,
+    [...bindingArgs(identity, scope), rows[0]!.floor],
+  );
+}
+/** One call belongs inside the projection transaction. The callback may query
+ * or modify the model with the provided client and returns only changed rows.
+ * An empty mutation list initializes an empty collection without advancing it. */
+export async function updateProjectionRows(
+  client: PoolClient,
+  identity: ProjectionIdentity,
+  scope: string,
+  mutate: (client: PoolClient) => Promise<readonly RowMutation[]>,
+  policy: RowJournalPolicy = {},
+): Promise<string> {
+  journalPolicy(policy);
+  await lockBinding(client, identity, scope);
+  const mutations = await mutate(client);
+  if (mutations.length > maxMutations)
+    throw new RangeError(`at most ${maxMutations} row mutations per call`);
+  const seen = new Set<string>();
+  const checked = mutations.map((mutation) => {
+    assertKey(mutation.entityId, "entityId");
+    if (seen.has(mutation.entityId))
+      throw new Error("duplicate entity in one mutation batch");
+    seen.add(mutation.entityId);
+    if (mutation.kind === "delete") return { ...mutation, json: null };
+    if (mutation.kind !== "upsert") throw new Error("invalid row mutation");
+    const json = JSON.stringify(mutation.state);
+    if (json === undefined || Buffer.byteLength(json) > rowBytes)
+      throw new Error("row state must be JSON and at most 64 KiB");
+    return { ...mutation, json };
+  });
+  const { rows } = await client.query<{ revision: string }>(
+    `UPDATE projection_runtime.row_heads SET revision=revision+$4::int WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 RETURNING revision::text`,
+    [...bindingArgs(identity, scope), checked.length],
+  );
+  const latest = rows[0]!.revision;
+  const start = BigInt(latest) - BigInt(checked.length);
+  for (const [index, mutation] of checked.entries()) {
+    const revision = (start + BigInt(index) + 1n).toString();
+    const args = [...bindingArgs(identity, scope), mutation.entityId];
+    if (mutation.kind === "upsert")
+      await client.query(
+        `INSERT INTO projection_runtime.row_values(projection_name,generation_id,scope_key,entity_id,revision,state) VALUES ($1,$2,$3,$4,$5,$6::jsonb) ON CONFLICT(projection_name,generation_id,scope_key,entity_id) DO UPDATE SET revision=EXCLUDED.revision,state=EXCLUDED.state`,
+        [...args, revision, mutation.json],
+      );
+    else
+      await client.query(
+        "DELETE FROM projection_runtime.row_values WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 AND entity_id=$4",
+        args,
+      );
+    await client.query(
+      `INSERT INTO projection_runtime.row_journal(projection_name,generation_id,scope_key,entity_id,revision,kind,state) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+      [...args, revision, mutation.kind, mutation.json],
+    );
+  }
+  await pruneLocked(client, identity, scope, latest, policy);
+  return makeCursor(identity.name, scope, identity.generationId, latest);
+}
+export interface RowCollectionReader {
+  readAfter(
+    scope: string,
+    cursor: string,
+    limit: number,
+  ): Promise<RowChangePage>;
+  createSnapshot(
+    scope: string,
+    options?: RowSnapshotOptions,
+    limit?: number,
+  ): Promise<RowSnapshotPage | undefined>;
+  readSnapshotPage(
+    scope: string,
+    snapshotId: string,
+    after: string | undefined,
+    limit: number,
+  ): Promise<RowSnapshotPage | undefined>;
+}
+export class PostgresRowCollection implements RowCollectionReader {
+  constructor(
+    private readonly pool: Pool,
+    private readonly projection: string,
+  ) {}
+  /** Stable bounded materialized snapshot. Scope lock prevents writes during
+   * copy; leases retain the necessary journal until expiry/hard retention. */
+  async createSnapshot(
+    scope: string,
+    options: RowSnapshotOptions = {},
+    limit = 50,
+  ): Promise<RowSnapshotPage | undefined> {
+    assertKey(scope, "scope");
+    const size = bounded(limit, 1, maxPage, "page size"),
+      maxRows = bounded(options.maxRows ?? 10_000, 1, 100_000, "maxRows"),
+      maxSnapshotBytes = bounded(
+        options.maxSnapshotBytes ?? 64 * 1024 * 1024,
+        rowBytes,
+        256 * 1024 * 1024,
+        "maxSnapshotBytes",
+      ),
+      ttlMs = bounded(options.ttlMs ?? 300_000, 1000, 900_000, "ttlMs"),
+      maxSnapshots = bounded(options.maxSnapshots ?? 4, 1, 16, "maxSnapshots");
+    const client = await this.pool.connect();
+    let id: string | undefined;
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'",
+      );
+      const { rows: generation } = await client.query<{
+        generation_id: string;
+      }>(
+        "SELECT generation_id::text FROM projection_runtime.generations WHERE projection_name=$1 AND status='active' FOR SHARE",
+        [this.projection],
+      );
+      if (!generation[0]) {
+        await client.query("ROLLBACK");
+        return;
+      }
+      const identity = {
+        name: this.projection,
+        generationId: generation[0].generation_id,
+      };
+      await lockBinding(client, identity, scope, true);
+      const args = [...bindingArgs(identity, scope)];
+      await client.query(
+        "DELETE FROM projection_runtime.row_snapshots WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 AND expires_at<=clock_timestamp()",
+        args,
+      );
+      const count = await client.query<{ count: number }>(
+        "SELECT count(*)::int AS count FROM projection_runtime.row_snapshots WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3",
+        args,
+      );
+      if (count.rows[0]!.count >= maxSnapshots)
+        throw new Error("snapshot capacity reached");
+      const rowCount = await client.query<{ count: number; bytes: string }>(
+        "SELECT count(*)::int AS count,COALESCE(sum(octet_length(state::text)),0)::text AS bytes FROM (SELECT state FROM projection_runtime.row_values WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 LIMIT $4) bounded",
+        [...args, maxRows + 1],
+      );
+      if (rowCount.rows[0]!.count > maxRows)
+        throw new Error("collection exceeds maximum snapshot rows");
+      if (BigInt(rowCount.rows[0]!.bytes) > BigInt(maxSnapshotBytes))
+        throw new Error("collection exceeds maximum snapshot bytes");
+      id = randomUUID();
+      await client.query(
+        `INSERT INTO projection_runtime.row_snapshots(snapshot_id,projection_name,generation_id,scope_key,revision,expires_at) SELECT $4,projection_name,generation_id,scope_key,revision,clock_timestamp()+$5::int*interval '1 millisecond' FROM projection_runtime.row_heads WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3`,
+        [...args, id, ttlMs],
+      );
+      await client.query(
+        `INSERT INTO projection_runtime.row_snapshot_values(snapshot_id,entity_id,revision,state) SELECT $4,entity_id,revision,state FROM projection_runtime.row_values WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3`,
+        [...args, id],
+      );
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+    return this.readSnapshotPage(scope, id!, undefined, size);
+  }
+  async readSnapshotPage(
+    scope: string,
+    snapshotId: string,
+    after: string | undefined,
+    limit: number,
+  ): Promise<RowSnapshotPage | undefined> {
+    assertKey(scope, "scope");
+    if (after !== undefined) assertKey(after, "after");
+    bounded(limit, 1, maxPage, "page size");
+    if (
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(
+        snapshotId,
+      )
+    )
+      return;
+    const result = await this.pool.query<{
+      generation_id: string;
+      head: string;
+      entity_id: string | null;
+      revision: string | null;
+      state: unknown;
+    }>(
+      `SELECT s.generation_id::text,s.revision::text AS head,r.entity_id,r.revision::text,r.state FROM projection_runtime.row_snapshots s JOIN projection_runtime.generations g USING(projection_name,generation_id) LEFT JOIN LATERAL(SELECT entity_id,revision,state FROM projection_runtime.row_snapshot_values WHERE snapshot_id=s.snapshot_id AND ($4::text IS NULL OR entity_id>$4::text COLLATE "C") ORDER BY entity_id LIMIT $5) r ON true WHERE s.snapshot_id=$1 AND s.projection_name=$2 AND s.scope_key=$3 AND g.status='active' AND s.expires_at>clock_timestamp() ORDER BY r.entity_id`,
+      [snapshotId, this.projection, scope, after ?? null, limit + 1],
+    );
+    const first = result.rows[0];
+    if (!first) return;
+    const rows = result.rows
+      .filter(
+        (row): row is typeof row & { entity_id: string; revision: string } =>
+          row.entity_id !== null && row.revision !== null,
+      )
+      .slice(0, limit)
+      .map((row) => ({
+        entityId: row.entity_id,
+        revision: row.revision,
+        state: row.state,
+      }));
+    return {
+      snapshotId,
+      cursor: makeCursor(
+        this.projection,
+        scope,
+        first.generation_id,
+        first.head,
+      ),
+      revision: first.head,
+      rows,
+      ...(result.rows.length > limit
+        ? { nextAfter: rows.at(-1)!.entityId }
+        : {}),
+    };
+  }
+  async readAfter(
+    scope: string,
+    cursor: string,
+    limit: number,
+  ): Promise<RowChangePage> {
+    assertKey(scope, "scope");
+    bounded(limit, 1, maxPage, "page size");
+    const parsed = parseCursor(this.projection, scope, cursor);
+    if (!parsed) return { type: "resync" };
+    const { rows } = await this.pool.query<{
+      generation_id: string;
+      head: string;
+      floor: string;
+      entity_id: string | null;
+      revision: string | null;
+      kind: "upsert" | "delete" | null;
+      state: unknown;
+    }>(
+      `SELECT h.generation_id::text,h.revision::text AS head,h.floor::text,c.entity_id,c.revision::text,c.kind,c.state FROM projection_runtime.row_heads h JOIN projection_runtime.generations g USING(projection_name,generation_id) LEFT JOIN LATERAL(SELECT entity_id,revision,kind,state FROM projection_runtime.row_journal WHERE projection_name=h.projection_name AND generation_id=h.generation_id AND scope_key=h.scope_key AND revision>$3::bigint ORDER BY revision LIMIT $4) c ON true WHERE h.projection_name=$1 AND h.scope_key=$2 AND g.status='active' ORDER BY c.revision`,
+      [this.projection, scope, parsed.revision.toString(), limit],
+    );
+    const first = rows[0];
+    if (
+      !first ||
+      first.generation_id !== parsed.generation ||
+      parsed.revision < BigInt(first.floor) ||
+      parsed.revision > BigInt(first.head)
+    )
+      return { type: "resync" };
+    if (parsed.revision === BigInt(first.head))
+      return { type: "changes", changes: [] };
+    const changes: RowChange[] = [];
+    for (const row of rows) {
+      if (
+        row.revision === null ||
+        row.entity_id === null ||
+        row.kind === null ||
+        BigInt(row.revision) !== parsed.revision + BigInt(changes.length) + 1n
+      )
+        return { type: "resync" };
+      const base = {
+        entityId: row.entity_id,
+        revision: row.revision,
+        cursor: makeCursor(
+          this.projection,
+          scope,
+          row.generation_id,
+          row.revision,
+        ),
+      };
+      changes.push(
+        row.kind === "delete"
+          ? { ...base, kind: "delete" }
+          : { ...base, kind: "upsert", state: row.state },
+      );
+    }
+    return { type: "changes", changes };
+  }
+}

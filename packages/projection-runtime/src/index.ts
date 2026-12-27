@@ -813,3 +813,7 @@ export type { KafkaProjectionConfig } from "./kafka.js";
 export type { KafkaReplayBatchOptions } from "./replay-batching.js";
 
 export * from "./feed.js";
+
+export * from "./row-journal.js";
+
+export * from "./row-http.js";

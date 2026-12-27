@@ -80,6 +80,8 @@ public aggregate and projection transformation APIs without Docker. See the
 [example](examples/inventory/README.md) for its explicit in-memory limitations.
 For a disposable local PostgreSQL database, `npm run demo:inventory-feed`
 illustrates the transactional snapshot/SSE protocol and reconnect behavior.
+For larger materialized collections, see [incremental row journals, stable
+paged snapshots and grouped SSE](docs/row-collections.md).
 
 ## Tests
 

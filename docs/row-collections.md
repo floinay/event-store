@@ -1,0 +1,129 @@
+# Incremental row collections and grouped subscriptions
+
+The full-replacement snapshot feed is useful for small state objects. A larger
+collection should not resend its entire dataset after every aggregate event.
+The [row journal](../packages/projection-runtime/src/row-journal.ts) is a
+separate, reusable API for incremental materialized rows, versioned deletions,
+consistent keyset snapshot pages and bounded grouped streaming. It builds on
+the same projection inbox/checkpoint transaction, without application-specific
+schemas or domain code.
+
+## Write boundary
+
+Use `updateProjectionRows(client, identity, scope, mutate, policy)` from a
+`ProjectionTransactionRunner` handler. The callback receives that handler's
+transaction client, applies any custom model updates and returns only changed
+rows (`{entityId, kind: 'upsert', state}` or `{entityId, kind: 'delete'}`). The
+runtime takes a generation share lock and a transaction-scoped binding lock
+**before** deriving changes. It serializes concurrent writers of the same scope
+and assigns consecutive revisions. Live rows, tombstones in the durable
+journal, retention floor, inbox and checkpoint commit or roll back together.
+An empty mutation list is valid and initializes revision zero. Replayed inbox
+records never rerun the callback. A physical Kafka offset is not a row revision.
+
+```mermaid
+sequenceDiagram
+    participant K as Projection runner
+    participant DB as PostgreSQL
+    participant M as Incremental handler
+    K->>DB: Begin + deduplicate inbox
+    K->>DB: Lock generation and binding
+    K->>M: Derive changed rows in transaction
+    M-->>K: Upserts and deletions only
+    K->>DB: Update row state + append consecutive journal revisions
+    K->>DB: Advance retained floor + checkpoint + commit
+```
+
+Rows are JSONB with explicit stable entity IDs. The root table uses the
+projection identity, generation, scope and entity as its primary key. These
+are generic runtime tables, not generated business schemas. Applications are
+free to maintain additional indexed read models in the same handler. Keep a
+consistent lock order if one transaction touches multiple bindings. Use a
+single deployed retention policy per binding.
+
+## Stable snapshots and replay
+
+`PostgresRowCollection.createSnapshot(scope)` allocates a bounded lease and
+copies current rows at one revision under the binding lock. The first page
+contains a cursor for that **same** generation/scope/revision and a continuation
+key. `readSnapshotPage(scope, snapshotId, nextAfter, limit)` reads the next
+stable keyset page. Live changes arriving between pages do not change their
+contents; even an empty snapshot includes a revision-zero cursor.
+
+```mermaid
+sequenceDiagram
+    participant C as Replica client
+    participant API as Collection API
+    participant DB as Row tables
+    C->>API: Create snapshot for authorized scope
+    API->>DB: Bind generation and capture rows at revision R
+    API-->>C: Page 1, lease, cursor R
+    Note over DB: Concurrent mutations R+1, R+2
+    C->>API: Read remaining stable pages
+    API-->>C: Same cursor R, final rows
+    C->>API: Subscribe from cursor R
+    API-->>C: Ordered upserts and tombstones R+1..N
+    Note over C: Stage snapshot and apply deltas before activation
+```
+
+`readAfter(scope, cursor, limit)` returns contiguous ordered changes, each
+with a durable revision and cursor. It returns `resync` for malformed,
+wrong-binding, wrong-generation, expired, ahead or gapped cursors. Snapshot
+leases pin the needed journal prefix until their deadline or the hard revision
+retention bound. Expired leases can be invalidated sooner under high write
+volume, forcing a new snapshot rather than guessing missing changes.
+
+The [migration](../migrations/070_projection_row_journal.sql) defines durable
+head/floor, row state, change log and leased pages. Writes expire leases and
+prune bounded chunks of old revisions. Idle bindings retain old data until a
+subsequent update or snapshot lease cleanup; operators should provide
+periodic cleanup appropriate to their retention policy. This implementation
+limits each row to 64 KiB, 100 mutations per call, pages to 50 rows, and snapshot
+leases by configurable row count, total JSON bytes, count and duration. The
+copy intentionally has a bounded write pause for that binding. It is not an
+unbounded or zero-downtime historical snapshot service.
+
+## Grouped SSE
+
+Mount [`createRowCollectionHandler`](../packages/projection-runtime/src/row-http.ts)
+under a collection namespace. It provides:
+
+- `POST /row-snapshots` with `{scope}` creates a lease and first page.
+- `GET /row-snapshots?scope=...&id=...&after=...` reads the next keyset page.
+- `POST /row-stream` with `{subscriptions: [{id, scope, cursor}]}` starts one
+  SSE stream for a bounded membership. `id` is the caller's correlation ID,
+  not credentials or server identity. Duplicate IDs or scopes are rejected.
+
+Each `changes` SSE frame carries `{subscriptionId, cursor, changes}`; each
+change has its own row revision and cursor. `resync` or `denied` affects just
+the specified subscription. A client reconnects by posting its complete
+membership with **each binding's last durably applied cursor**, never a global
+`Last-Event-ID` that might skip progress in a different scope. The server polls
+one bounded page per binding in each round, awaits socket drain or disconnects,
+and does not accumulate an unbounded outgoing queue. It checks caller-supplied
+scope authorization before creating any snapshot or reading rows and on every
+stream poll. Authentication and mapping a principal to an authorized scope
+must be supplied by the application; neither cursors nor lease IDs grant access.
+
+```mermaid
+flowchart LR
+    C[Client per-binding durable cursor map] -->|POST membership| G[Grouped SSE adapter]
+    G --> A{Authorize subscription}
+    A -->|allowed| R[Read contiguous journal page]
+    R --> B{Cursor valid?}
+    B -->|yes| S[Scoped changes frame]
+    B -->|no| X[Scoped resync frame]
+    A -->|revoked| D[Scoped denied frame]
+    S --> C
+    X --> C
+    D --> C
+```
+
+Start with the [real PostgreSQL row-journal integration tests](../tests/integration/row-journal.test.ts)
+and [Node HTTP contract tests](../tests/unit/row-http.test.ts). The first
+exercises transactions and grouped HTTP over actual database changes; the
+second isolates authorization, duplicate membership, capacity, per-binding
+reset and reconnect behavior. Exact execution evidence belongs in
+[reliability evidence](reliability-evidence.md). Production cleanup, storage
+index strategy, authentication integration, high-fanout testing, and measured
+snapshot pause remain deployment concerns, not guaranteed benchmarks.
