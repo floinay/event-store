@@ -25,7 +25,7 @@ The JS-visible object-store method counts were:
 | Group connection, 120 changes in 3 frames / 20 hot IDs per frame | 120 full gets + 120 writes   | 60 key-only gets + 60 writes            | 4                                  |
 | Group reconnect, same 120-change shape                           | 120 full gets + 120 writes   | 60 key-only gets + 60 writes            | 4                                  |
 
-These are native-API-shaped method calls observed through the emulator, not actual browser disk I/O, CPU time, memory, or performance milliseconds. In particular, distinct-key and snapshot phases have unchanged row request totals; batching reduces serialized waits and old-state materialization, not the number of keys that must be written. The hot case has 90% fewer row requests; the grouped cases each have 50% fewer. Native-browser elapsed-time benefit is a hypothesis to verify rather than a claim. The cloud Chromium wrapper lacks its browser binary, so the browser harness must be executed on an environment with a real installed Chromium/Chrome before citing timing results.
+These are native-API-shaped method calls observed through the emulator, not actual browser disk I/O, CPU time, memory, or performance milliseconds. In particular, distinct-key and snapshot phases have unchanged row request totals; batching reduces serialized waits and old-state materialization, not the number of keys that must be written. The hot case has 90% fewer row requests; the grouped cases each have 50% fewer. The emulator is not a browser latency measure. The native test below separately verified the same request counts and final digest.
 
 ## Reproduce a native comparison
 
@@ -58,3 +58,30 @@ RUN_BROWSER_INTEGRATION=true CHROMIUM_PATH=/path/to/chromium-or-chrome \
 ```
 
 The optional benchmark is off in ordinary unit/integration runs. In an isolated development container where browser sandboxing is unavailable, the explicit `CHROMIUM_NO_SANDBOX=true` option is restricted to the fixture's temporary local synthetic profile; it is not a production/browser security recommendation.
+
+## Measured native Chrome comparison, 2026-12-27
+
+Baseline: `c83ac010aac4b1a4961fb42fa566b3ec5eb6dd75`.
+Candidate: `d574f366e992662549b7f1315557aeaffe19a529`.
+One isolated macOS arm64 M3 Max host, Chrome 159.0.8154.113 (headless)
+with fresh temporary profile, Node 24.13.1. Twenty measured alternating runs
+per variant, two warmups. Test passed 1/1, 8.86 s total. The separate actual
+HTTP/IndexedDB browser smoke passed 1/1 in 0.658 s. The complete sorted
+992-row state, revision 3040 and digest above matched; strict transaction
+counts were identical. Native method counts confirmed the structural table.
+Raw samples: [replica-20261227.json](benchmark-results/replica-20261227.json).
+
+| Phase             | Baseline p50 / p95 / p99 (ms) | Candidate p50 / p95 / p99 (ms) |
+| ----------------- | ----------------------------: | -----------------------------: |
+| Snapshot stage    |           84.8 / 90.8 / 100.4 |             42.0 / 48.6 / 61.1 |
+| Snapshot activate |               1.8 / 2.1 / 2.2 |                1.9 / 2.6 / 2.9 |
+| Live distinct     |            43.2 / 52.6 / 64.8 |             19.3 / 24.0 / 25.7 |
+| Live hot          |            41.7 / 45.7 / 68.1 |                3.5 / 4.2 / 5.6 |
+| Group initial     |            13.4 / 14.2 / 15.7 |                5.7 / 7.0 / 7.4 |
+| Group reconnect   |            12.5 / 13.2 / 14.0 |                5.3 / 7.1 / 9.3 |
+
+The largest benefit is the repeated-ID case (about 10.9x lower p95), not
+an assumption that all browser operations are faster. The unchanged activation
+path was slightly slower in this run (0.5 ms p95), so no activation improvement
+is claimed. The grouped stream embeds synthetic frames, not real network
+latency, and there is no browser CPU, memory or physical I/O measurement.

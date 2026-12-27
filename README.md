@@ -20,9 +20,13 @@ events to a Kafka consumer within a practical latency budget.
 ## Design
 
 See the [architecture and guarantees](docs/architecture.md) for sequence
-diagrams, failure boundaries and the planned rebuild/SSE demonstration.
+diagrams, failure boundaries and the rebuild/SSE demonstration.
 The [benchmark methodology](docs/benchmarks.md) distinguishes the measured
-transport span from projection and browser latency.
+transport span from projection and browser latency. The synthetic comparisons
+cover [projection transaction batching](docs/benchmarks.md#measured-incremental-row-journal-transactions),
+[typed routing and source backfill](docs/typed-dispatch-and-backfill.md),
+and [native IndexedDB replication](docs/row-replica-benchmark.md). These are
+measured comparisons with the previous public baseline, not a production SLO.
 
 ```text
 gRPC client
@@ -62,8 +66,8 @@ that proof.
   reconciliation and promotion-timeline proof.
 - The repository includes executable failure scenarios rather than relying on
   diagrams alone.
-- The latency probe measures the meaningful span: SQL commit completion to a
-  `read_committed` Kafka consumer receipt.
+- The latency probe separately measures SQL commit completion and client
+  invocation to a `read_committed` Kafka consumer receipt.
 
 ## Library status
 

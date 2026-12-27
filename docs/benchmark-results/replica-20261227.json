@@ -1,0 +1,288 @@
+{
+  "ok": true,
+  "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+  "workload": {
+    "replacementRows": 1000,
+    "previousRows": 200,
+    "pageSize": 250,
+    "distinctUpdates": 400,
+    "hotUpdates": 400,
+    "hotIds": 40,
+    "groupedChangesPerConnection": 120,
+    "groupedFrameSize": 40,
+    "groupedHotIds": 20,
+    "stateTextBytes": 256
+  },
+  "warmups": 2,
+  "runs": 20,
+  "percentileMethod": "nearest-rank, descriptive only; p99 often equals max at small n",
+  "timing": "performance.now around phase, excludes setup/cleanup/final verification and native-request counting; group uses fixed in-browser SSE chunks, no network timing",
+  "resourceLimits": "JS-visible native IDB request counts and strict transactions, not disk IO; CPU time, memory and actual disk IO unavailable",
+  "finalRows": 992,
+  "finalRevision": 3040,
+  "digest": "8e1697f6379b71bb261489b861d33411959e8666de3354a889564534ec910ebc",
+  "before": {
+    "elapsed": {
+      "snapshotStage": {
+        "p50Ms": 84.8,
+        "p95Ms": 90.8,
+        "p99Ms": 100.4,
+        "samplesMs": [
+          88.1, 84.6, 86.2, 90.8, 83.2, 86.8, 81.3, 88.3, 82.3, 81.7, 100.4,
+          86.9, 81.3, 84.8, 86.5, 83.8, 85.1, 83.9, 84.3, 84.8
+        ]
+      },
+      "snapshotActivate": {
+        "p50Ms": 1.8,
+        "p95Ms": 2.1,
+        "p99Ms": 2.2,
+        "samplesMs": [
+          2, 2, 1.6, 1.6, 1.6, 1.8, 1.8, 2.2, 1.8, 1.7, 1.8, 1.9, 1.6, 2.1, 1.8,
+          2.1, 1.8, 1.7, 1.6, 1.8
+        ]
+      },
+      "liveDistinct": {
+        "p50Ms": 43.2,
+        "p95Ms": 52.6,
+        "p99Ms": 64.8,
+        "samplesMs": [
+          42.1, 48.5, 46.6, 45, 44.4, 41.3, 42.1, 41.5, 42.6, 49, 44.7, 43.2,
+          38.1, 38.7, 42.7, 64.8, 44.6, 40.4, 52.3, 52.6
+        ]
+      },
+      "liveHot": {
+        "p50Ms": 41.7,
+        "p95Ms": 45.7,
+        "p99Ms": 68.1,
+        "samplesMs": [
+          38.8, 43.8, 45.7, 44.6, 68.1, 41.3, 41.4, 42.1, 34.5, 42.2, 41.4,
+          42.8, 38.7, 41.6, 41.7, 43.2, 41.3, 42.3, 43.5, 40.9
+        ]
+      },
+      "groupInitial": {
+        "p50Ms": 13.4,
+        "p95Ms": 14.2,
+        "p99Ms": 15.7,
+        "samplesMs": [
+          13.1, 14.1, 12.7, 14.1, 13.9, 12.6, 13.8, 13.1, 12.2, 13.4, 13.5,
+          13.3, 12.5, 15.7, 13.2, 13.5, 13, 13.5, 13.6, 14.2
+        ]
+      },
+      "groupReconnect": {
+        "p50Ms": 12.5,
+        "p95Ms": 13.2,
+        "p99Ms": 14,
+        "samplesMs": [
+          12.7, 12.9, 12.6, 12.9, 12.5, 12.4, 12.7, 12.3, 12, 12.8, 12.2, 12.4,
+          11.9, 12.6, 11.9, 12.2, 14, 13.2, 13.1, 12.4
+        ]
+      }
+    },
+    "nativeRequests": {
+      "snapshotStage": {
+        "rowGet": 750,
+        "rowGetKey": 0,
+        "rowPut": 1000,
+        "rowDelete": 0,
+        "rowCursor": 0,
+        "metadataGet": 8,
+        "metadataPut": 4,
+        "metadataDelete": 0,
+        "transactions": 4,
+        "strictTransactions": 4
+      },
+      "snapshotActivate": {
+        "rowGet": 0,
+        "rowGetKey": 0,
+        "rowPut": 0,
+        "rowDelete": 1,
+        "rowCursor": 0,
+        "metadataGet": 2,
+        "metadataPut": 1,
+        "metadataDelete": 0,
+        "transactions": 1,
+        "strictTransactions": 1
+      },
+      "liveDistinct": {
+        "rowGet": 400,
+        "rowGetKey": 0,
+        "rowPut": 400,
+        "rowDelete": 0,
+        "rowCursor": 0,
+        "metadataGet": 2,
+        "metadataPut": 1,
+        "metadataDelete": 0,
+        "transactions": 1,
+        "strictTransactions": 1
+      },
+      "liveHot": {
+        "rowGet": 400,
+        "rowGetKey": 0,
+        "rowPut": 342,
+        "rowDelete": 58,
+        "rowCursor": 0,
+        "metadataGet": 2,
+        "metadataPut": 1,
+        "metadataDelete": 0,
+        "transactions": 1,
+        "strictTransactions": 1
+      },
+      "groupInitial": {
+        "rowGet": 120,
+        "rowGetKey": 0,
+        "rowPut": 106,
+        "rowDelete": 14,
+        "rowCursor": 0,
+        "metadataGet": 8,
+        "metadataPut": 3,
+        "metadataDelete": 0,
+        "transactions": 4,
+        "strictTransactions": 4
+      },
+      "groupReconnect": {
+        "rowGet": 120,
+        "rowGetKey": 0,
+        "rowPut": 106,
+        "rowDelete": 14,
+        "rowCursor": 0,
+        "metadataGet": 8,
+        "metadataPut": 3,
+        "metadataDelete": 0,
+        "transactions": 4,
+        "strictTransactions": 4
+      }
+    }
+  },
+  "after": {
+    "elapsed": {
+      "snapshotStage": {
+        "p50Ms": 42,
+        "p95Ms": 48.6,
+        "p99Ms": 61.1,
+        "samplesMs": [
+          40.1, 42.2, 44.3, 43.3, 42.4, 42, 42, 45.9, 39.8, 40.3, 61.1, 41.6,
+          41, 40.3, 46, 42.7, 42.5, 48.6, 38.2, 41.4
+        ]
+      },
+      "snapshotActivate": {
+        "p50Ms": 1.9,
+        "p95Ms": 2.6,
+        "p99Ms": 2.9,
+        "samplesMs": [
+          1.7, 1.7, 2.6, 2.3, 2, 2.1, 1.6, 1.9, 1.7, 1.6, 1.9, 1.5, 2.2, 1.5, 2,
+          2.9, 2.1, 2.2, 1.5, 1.7
+        ]
+      },
+      "liveDistinct": {
+        "p50Ms": 19.3,
+        "p95Ms": 24,
+        "p99Ms": 25.7,
+        "samplesMs": [
+          18.1, 17.6, 25.7, 20.8, 21, 17.9, 18.9, 21.5, 17.1, 17.2, 19.3, 18.3,
+          20.1, 20.5, 21.8, 18.5, 24, 21.1, 18.1, 21.8
+        ]
+      },
+      "liveHot": {
+        "p50Ms": 3.5,
+        "p95Ms": 4.2,
+        "p99Ms": 5.6,
+        "samplesMs": [
+          3.5, 3.4, 3.6, 4.2, 3.5, 3.4, 3.2, 3.7, 3.3, 3.3, 3.5, 3.1, 3.6, 3.6,
+          3.3, 4.1, 3.8, 5.6, 2.8, 3.6
+        ]
+      },
+      "groupInitial": {
+        "p50Ms": 5.7,
+        "p95Ms": 7,
+        "p99Ms": 7.4,
+        "samplesMs": [
+          5.7, 5.2, 5.9, 6.1, 5.7, 5.6, 5.3, 5.7, 5.7, 5.8, 5.4, 6.3, 5.5, 5.7,
+          7.4, 6.9, 7, 6.7, 5.2, 5
+        ]
+      },
+      "groupReconnect": {
+        "p50Ms": 5.3,
+        "p95Ms": 7.1,
+        "p99Ms": 9.3,
+        "samplesMs": [
+          5.1, 5.1, 5.3, 5.5, 4.9, 5.5, 5.3, 5.1, 6.1, 5.9, 5, 6.1, 5.2, 5.1,
+          7.1, 9.3, 6.4, 6.1, 5.3, 5.8
+        ]
+      }
+    },
+    "nativeRequests": {
+      "snapshotStage": {
+        "rowGet": 0,
+        "rowGetKey": 750,
+        "rowPut": 1000,
+        "rowDelete": 0,
+        "rowCursor": 0,
+        "metadataGet": 8,
+        "metadataPut": 4,
+        "metadataDelete": 0,
+        "transactions": 4,
+        "strictTransactions": 4
+      },
+      "snapshotActivate": {
+        "rowGet": 0,
+        "rowGetKey": 0,
+        "rowPut": 0,
+        "rowDelete": 1,
+        "rowCursor": 0,
+        "metadataGet": 2,
+        "metadataPut": 1,
+        "metadataDelete": 0,
+        "transactions": 1,
+        "strictTransactions": 1
+      },
+      "liveDistinct": {
+        "rowGet": 0,
+        "rowGetKey": 400,
+        "rowPut": 400,
+        "rowDelete": 0,
+        "rowCursor": 0,
+        "metadataGet": 2,
+        "metadataPut": 1,
+        "metadataDelete": 0,
+        "transactions": 1,
+        "strictTransactions": 1
+      },
+      "liveHot": {
+        "rowGet": 0,
+        "rowGetKey": 40,
+        "rowPut": 34,
+        "rowDelete": 6,
+        "rowCursor": 0,
+        "metadataGet": 2,
+        "metadataPut": 1,
+        "metadataDelete": 0,
+        "transactions": 1,
+        "strictTransactions": 1
+      },
+      "groupInitial": {
+        "rowGet": 0,
+        "rowGetKey": 60,
+        "rowPut": 54,
+        "rowDelete": 6,
+        "rowCursor": 0,
+        "metadataGet": 8,
+        "metadataPut": 3,
+        "metadataDelete": 0,
+        "transactions": 4,
+        "strictTransactions": 4
+      },
+      "groupReconnect": {
+        "rowGet": 0,
+        "rowGetKey": 60,
+        "rowPut": 54,
+        "rowDelete": 6,
+        "rowCursor": 0,
+        "metadataGet": 8,
+        "metadataPut": 3,
+        "metadataDelete": 0,
+        "transactions": 4,
+        "strictTransactions": 4
+      }
+    }
+  }
+}
