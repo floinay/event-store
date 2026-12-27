@@ -204,3 +204,14 @@ LATENCY_BATCH_SIZE=1 LATENCY_PAYLOAD_BYTES=128 LATENCY_STREAM_COUNT=1000 \
 npx vitest run --no-file-parallelism tests/performance/cdc-latency.test.ts
 # Repeat with LATENCY_CONCURRENCY=4.
 ```
+
+## Matched-rate acceptance and CPU tradeoff
+
+See the [full matched-rate A/B](matched-rate-benchmark.md) for actual gRPC,
+Kafka, two shared durable row projections and source rebuild attempts on two
+public revisions at the same 20 events/s offered workload. Four comparable
+steady windows per revision and a targeted row-handler CPU attribution found
+an adverse PostgreSQL CPU signal despite fewer query calls and favorable
+throughput in some isolated profiles. This reference has not passed a uniform
+latency/resource savings gate. The raw fixture measurements, limitations and
+remaining PostgreSQL CPU investigation are explicit there.

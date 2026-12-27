@@ -168,3 +168,47 @@ Machine-readable results (all synthetic):
 The matched comparison is between these two public revisions only. It does
 not establish latency or resource parity with another implementation, peak
 memory at saturation, or a production SLO.
+
+### One targeted PostgreSQL CPU attribution pass
+
+Because the matched workload showed an unfavorable PostgreSQL CPU signal,
+we isolated the changed row-mutation implementation using the existing real
+[transaction-runner benchmark](../tests/performance/row-journal-throughput.test.ts).
+The baseline row journal module is built from exact `c83ac010`, the candidate
+row journal is the unchanged implementation in `8519021` tested by harness
+revision `ffc7610`. Both implementations run through the same current
+transaction runner, same PostgreSQL instance and alternating pair order.
+This profile uses the same 64-stream, 20-row, 128-byte payload and periodic
+tombstone waveform as the matched-rate fixture, with 80 warmups/240 measured
+records per variant and two alternating pairs. This is direct transaction
+load, not gRPC/Kafka traffic or the 20/s scheduled offer rate. Fixture-only
+PostgreSQL cgroup CPU is sampled around each measured section; it includes
+incidental DB work, not just one statement. All row/journal hashes matched;
+1/1 test passed in 18.22 s, with original Docker sets preserved.
+
+| Pair | Mutations/s baseline → candidate | p95 event ms baseline → candidate | PostgreSQL CPU s/1,000 events baseline → candidate | WAL MB/240 events baseline → candidate |
+| ---- | -------------------------------: | --------------------------------: | -------------------------------------------------: | -------------------------------------: |
+| 1    |                    1,770 → 1,624 |                     13.48 → 17.14 |                                        6.27 → 8.94 |                          4.550 → 4.557 |
+| 2    |                    1,208 → 1,322 |                     20.90 → 20.00 |                                      10.99 → 11.92 |                          4.925 → 4.564 |
+
+This is further evidence of higher PostgreSQL CPU for this changed row path
+under the tested wider-key waveform, despite fewer driver calls. The latency
+and throughput direction changes between pairs, and the earlier tighter-key
+20-row profile showed substantial throughput gains. A universal row-count
+threshold or reverting every 20-row batch is therefore not justified by these
+results. **The PostgreSQL CPU tradeoff remains unresolved; do not treat this
+reference as having passed a uniform speed/resource parity gate.** Further
+query-level attribution and target-workload optimization require a separate
+bounded investigation. No candidate tuning or production change was made
+merely to improve a single synthetic number.
+
+[Raw attribution evidence](benchmark-results/row-cpu-attribution-20261227.json).
+Use the separately built baseline module as in the earlier row-journal
+benchmark, with optional fixture-only CPU measurement enabled:
+
+```sh
+RUN_ROW_BENCHMARK=true ROW_CPU_ATTRIBUTION=true \
+ROW_BENCHMARK_BASELINE_MODULE=/tmp/row-journal-baseline.mjs \
+ROW_BENCHMARK_OUTPUT=/tmp/row-cpu-attribution.json \
+npx vitest run --no-file-parallelism tests/performance/row-journal-throughput.test.ts
+```

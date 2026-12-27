@@ -27,6 +27,8 @@ cover [projection transaction batching](docs/benchmarks.md#measured-incremental-
 [typed routing and source backfill](docs/typed-dispatch-and-backfill.md),
 and [native IndexedDB replication](docs/row-replica-benchmark.md). These are
 measured comparisons with the previous public baseline, not a production SLO.
+The [matched-rate acceptance](docs/matched-rate-benchmark.md) records a
+remaining PostgreSQL CPU tradeoff; uniform resource savings are not established.
 
 ```text
 gRPC client
