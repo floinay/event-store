@@ -420,14 +420,32 @@ suite("transactional incremental row journal", () => {
       await cp.ensureAtLowWatermark("synthetic-row-events", 0, 0n);
       const runner = new ProjectionTransactionRunner(pool, identity, (e) => e);
       const collection = new PostgresRowCollection(pool, identity.name);
+      let mutationStatements = 0;
       const consume = async (
         offset: bigint,
         changes: RowMutation[],
         fail = false,
       ) =>
         runner.process(record(0, offset), async (client) => {
+          const measuredClient = new Proxy(client, {
+            get(target, key, receiver) {
+              if (key === "query")
+                return (...args: unknown[]) => {
+                  if (
+                    typeof args[0] === "string" &&
+                    /(?:INSERT INTO|DELETE FROM) projection_runtime\.(?:row_values|row_journal)\b/.test(
+                      args[0],
+                    ) &&
+                    !args[0].includes("WITH doomed")
+                  )
+                    mutationStatements++;
+                  return Reflect.apply(target.query, target, args);
+                };
+              return Reflect.get(target, key, receiver);
+            },
+          });
           await updateProjectionRows(
-            client,
+            measuredClient,
             identity,
             "warehouse",
             async () => changes,
@@ -436,6 +454,7 @@ suite("transactional incremental row journal", () => {
           if (fail) throw new Error("rollback strategy writes");
         });
       await consume(0n, []);
+      expect(mutationStatements).toBe(0);
       const initial = await collection.createSnapshot("warehouse");
       expect(initial).toMatchObject({ revision: "0", rows: [] });
       await consume(1n, [
@@ -443,6 +462,7 @@ suite("transactional incremental row journal", () => {
         { entityId: "a", kind: "upsert", state: null },
         del("missing"),
       ]);
+      expect(mutationStatements).toBe(strategy === "batched" ? 1 : 6);
       await consume(2n, [
         del("z"),
         { entityId: "nullable", kind: "upsert", state: null },
@@ -491,6 +511,14 @@ suite("transactional incremental row journal", () => {
         { entityId: "a", revision: "6", state: { quantity: 2 } },
         { entityId: "nullable", revision: "5", state: null },
       ]);
+      mutationStatements = 0;
+      await consume(3n, [up("single", 7)]);
+      expect(mutationStatements).toBe(strategy === "batched" ? 1 : 2);
+      await consume(4n, [del("single")]);
+      expect(mutationStatements).toBe(strategy === "batched" ? 2 : 4);
+      expect((await collection.createSnapshot("warehouse"))?.revision).toBe(
+        "8",
+      );
     },
     30_000,
   );
