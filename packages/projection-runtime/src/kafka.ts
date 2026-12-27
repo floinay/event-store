@@ -29,6 +29,8 @@ export interface KafkaProjectionConfig {
   partitionAssignors?: KafkaJS.PartitionAssignors[];
   /** Opt-in bounded replay batches for a dedicated topic and building generation. */
   replayBatch?: KafkaReplayBatchOptions;
+  /** Live handoff mode: writes are fenced when the generation is retired. */
+  requireActiveGeneration?: boolean;
 }
 
 function toConsumedRecord(
@@ -129,7 +131,11 @@ export class KafkaProjectionRunner {
       this.config.replayBatch === undefined
         ? undefined
         : replayBatchLimits(this.config.replayBatch);
-    if (replayLimits !== undefined) {
+    if (replayLimits !== undefined && this.config.requireActiveGeneration)
+      throw new Error(
+        "replay and active generation modes are mutually exclusive",
+      );
+    if (replayLimits !== undefined || this.config.requireActiveGeneration) {
       const runner = this.transactionRunner.projectionIdentity;
       const checkpoint = this.checkpointStore.projectionIdentity;
       if (
@@ -139,7 +145,9 @@ export class KafkaProjectionRunner {
         throw new ProjectionGenerationError(
           "replay runner and checkpoint identity must match",
         );
-      await this.checkpointStore.assertBuildingGeneration();
+      await this.checkpointStore.assertGeneration(
+        replayLimits !== undefined ? "building" : "active",
+      );
     }
     const lifecycleAbort = new AbortController();
     const kafka = new KafkaJS.Kafka({
@@ -510,6 +518,8 @@ export class KafkaProjectionRunner {
                 this.transactionRunner.process(record, this.apply, {
                   allowReadCommittedOffsetGap: record.offset > expected,
                   requireBuildingGeneration: replayLimits !== undefined,
+                  requireActiveGeneration:
+                    this.config.requireActiveGeneration === true,
                   transactionTimeoutMs: 10_000,
                   abortSignal: signal,
                 }),

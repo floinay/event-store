@@ -346,13 +346,19 @@ export class ProjectionCheckpointStore {
   }
 
   async assertBuildingGeneration(): Promise<void> {
+    return this.assertGeneration("building");
+  }
+
+  async assertGeneration(status: "building" | "active"): Promise<void> {
     const result = await this.pool.query<{ status: string }>(
       "SELECT status FROM projection_runtime.generations WHERE projection_name=$1 AND generation_id=$2",
       [this.identity.name, this.identity.generationId],
     );
-    if (result.rows[0]?.status !== "building")
+    if (result.rows[0]?.status !== status)
       throw new ProjectionGenerationError(
-        "replay requires a building generation",
+        status === "building"
+          ? "replay requires a building generation"
+          : "live delivery requires an active generation",
       );
   }
 
@@ -406,6 +412,7 @@ export interface ProjectionProcessOptions {
   allowReadCommittedOffsetGap?: boolean;
   /** Replay writers must not mutate an active or retired generation. */
   requireBuildingGeneration?: boolean;
+  requireActiveGeneration?: boolean;
   transactionTimeoutMs?: number;
   abortSignal?: AbortSignal;
 }
@@ -603,16 +610,24 @@ export class ProjectionTransactionRunner {
           "SELECT set_config('transaction_timeout', $1, true)",
           [`${options.transactionTimeoutMs}ms`],
         );
-      if (options.requireBuildingGeneration) {
+      if (
+        options.requireBuildingGeneration ||
+        options.requireActiveGeneration
+      ) {
         // SHARE locks the generation row against status changes while allowing
         // different replay partitions to commit independently.
         const generation = await client.query<{ status: string }>(
           "SELECT status FROM projection_runtime.generations WHERE projection_name=$1 AND generation_id=$2 FOR SHARE",
           [this.identity.name, this.identity.generationId],
         );
-        if (generation.rows[0]?.status !== "building")
+        if (
+          generation.rows[0]?.status !==
+          (options.requireBuildingGeneration ? "building" : "active")
+        )
           throw new ProjectionGenerationError(
-            "replay requires a building generation",
+            options.requireBuildingGeneration
+              ? "replay requires a building generation"
+              : "live delivery requires an active generation",
           );
         assertNotRebalanced();
       }

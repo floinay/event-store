@@ -341,3 +341,38 @@ introducing application-specific business code.
 - Complete online historical rebuild/cutover and live API: proposed; test before
   making guarantee claims.
 - Measurements: [benchmark methodology](benchmarks.md).
+
+## Fenced replay-to-live handoff
+
+The [replay coordinator](../tools/replay/src/index.ts) reconstructs barrier
+proof from canonical event hashes, committed inbox rows and checkpoint
+positions (not an observer). A stable replay group must have committed all 24
+barrier offsets. The fenced activation checks complete event-ID/hash
+reconciliation and independent checksums before setting the active generation
+and creating live checkpoints. The live consumer starts from those persisted
+positions and deduplicates overlapping events. This is a bounded write pause;
+operator read routing and worker lifecycle remain explicit.
+
+```mermaid
+sequenceDiagram
+    participant V as Replay coordinator
+    participant P as PostgreSQL
+    participant K as Kafka
+    participant W as Replay worker
+    participant L as New live worker
+    W->>P: Model + inbox + checkpoint (one transaction)
+    W->>K: Commit consumed offsets
+    V->>P: Lock source + generation
+    V->>P: Reconcile canonical event IDs, hashes and barriers
+    V->>K: Verify group offsets and capture live low watermarks
+    V->>P: Seed checkpoints + activate generation (atomic)
+    Note over W: Building-generation fence rejects further mutations
+    L->>P: Load durable live checkpoints
+    L->>K: Seek retained offsets
+    L->>P: Deduplicate overlap, commit new events
+```
+
+The [real connector integration test](../tests/integration/replay-coordinator.test.ts)
+exercises independent observer rejection, committed proof, and delivery after
+activation; it requires PostgreSQL/Kafka/Connect. Its execution is pending
+until the exact commit runs in a Docker environment.
