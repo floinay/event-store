@@ -65,6 +65,14 @@ that proof.
 - The latency probe measures the meaningful span: SQL commit completion to a
   `read_committed` Kafka consumer receipt.
 
+## Library status
+
+This is a standalone repository/workspace reference, not a published npm
+package. Workspace packages are intentionally `private`; consumers can clone
+and build the repository. A registry release requires a separate versioned
+public API, dependency review and packaging acceptance. See
+[validation and release boundaries](docs/reliability-evidence.md).
+
 ## Synthetic inventory demo
 
 Run `npm run demo:inventory` after installing the dependencies to exercise the

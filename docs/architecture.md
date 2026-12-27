@@ -1,8 +1,8 @@
 # Architecture and guarantees
 
 This is a reference implementation, not a guarantee that every workload or
-deployment is production-ready. The diagrams distinguish the current repository
-from the proposed live read-model API.
+deployment is production-ready. The diagrams describe current source-backed
+architecture and identify application responsibilities and test boundaries.
 
 ## Current write and delivery path
 

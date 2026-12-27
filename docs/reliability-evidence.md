@@ -71,8 +71,8 @@ test cleanup. No other Docker resources were stopped or pruned.
 - The new database batch test uses a synthetic committed range and a
   simulated post-commit crash; it does not substitute for a dedicated
   replay worker test with real Kafka process termination during a batch.
-- The complete online generation rebuild/catch-up, client snapshot and SSE
-  live API remain proposed features, not validated outcomes.
+- At this historical revision, generation rebuild/catch-up and snapshot/SSE
+  were not validated. Later exact-revision results follow below.
 - Re-run the full reliability and performance suite on the project's pinned
   Node version and deployment-like infrastructure before release.
 - npm audit printed 25 dependency findings (15 moderate, 8 high, 2 critical);
@@ -151,3 +151,63 @@ events. Existing Docker inventories (15 containers, 29 volumes, 3 networks,
 This is a bounded write-pause fixture, not proof of zero-downtime operation,
 production data throughput or a latency SLO. Concurrent workload/fault
 validation of the full cutover is still separate from this test.
+
+## Transactional snapshot + SSE reference
+
+Tested implementation `76fdc6ee9b8f5b94e8c77b1781f525d8d4fa5d80` on Apple Silicon:
+Node 24.13.1, npm 11.8.0, Docker Desktop 29.7.2 (Linux/arm64), PostgreSQL
+18.4-bookworm. Build passed.
+
+```bash
+RUN_INTEGRATION=true npx vitest run --no-file-parallelism tests/integration/snapshot-feed.test.ts
+```
+
+**1/1 real PostgreSQL test passed**, 2.04 seconds total (1.52 seconds test).
+Using the actual projection transaction runner, the test verified rollback
+after feed mutation (snapshot and checkpoint unchanged), two concurrent
+partition writers publishing quantities 2 then 3 in revision order, duplicate
+delivery leaving the snapshot unchanged, resync for expired or wrong-scope
+cursors, no changes after the current cursor, a building generation invisible
+to feed reads, and activation invalidating the old generation cursor with a
+new snapshot. Existing Docker inventory (15 containers, six running, 29
+volumes, three networks) was unchanged; temporary fixture resources were
+removed. No production state or private LMS material was used.
+
+The Node HTTP contract test (`tests/unit/snapshot-feed-http.test.ts`) uses a
+real listening HTTP server with a test reader. It verifies authentication,
+scope denial, a snapshot response, resync, Last-Event-ID precedence, capacity
+restraint, SSE framing and revocation during an active stream. Together the
+PostgreSQL and HTTP tests establish the reference components separately;
+not an HTTP-to-PostgreSQL process-crash, high-fanout or production load test.
+
+## Fresh independent checkout acceptance
+
+A separate clean clone of exact `76fdc6ee9b8f5b94e8c77b1781f525d8d4fa5d80`
+completed `npm ci` from the lockfile (network was needed for an uncached
+dependency), `npm run build`, `npm run test:unit` (**78/78**, 20 files),
+`npm run demo:inventory`, `npm run lint`, `npm run format`, and
+`npm run test:json-schema-compat`. Working tree remained clean. The inventory
+demo returned quantities 10/4/6 and 5/2/3, suppressed duplicate delivery and
+reported `replayMatches: true`. Cloud Node was 24.24.0 and npm 11.21.3; the
+repository pins Node 24.18.0. npm warned that dependency lifecycle scripts
+were restricted in the cloud environment. This clean-checkout run therefore
+validates standalone workspace build, unit behaviour and the Docker-free
+example, not real Kafka/CDC functionality; the separately recorded Mac
+integration runs provide the relevant runtime evidence.
+
+## Release boundaries and recommended follow-up
+
+- This is a standalone Git repository workspace with private npm packages,
+  not a published npm distribution. A registry release would require a public
+  package API/export and versioning strategy, dependency and license review,
+  a package-content audit, and clean consumer install tests.
+- Full suite on pinned Node and deployment-like infrastructure, dependency
+  vulnerability triage, multi-partition concurrent append/cutover fault
+  injection, measured cutover pause and historical fold throughput remain
+  necessary before production guarantees. The existing targeted fixtures
+  and timings are not an SLO or a throughput benchmark.
+- Snapshot feed uses bounded full replacement states and polling. Benchmark
+  fanout, polling load, retention and client drain before deploying at scale;
+  production authorization, transport security, rate limits, generation
+  cleanup/rollback and app-specific read model routing remain integration
+  responsibilities.
