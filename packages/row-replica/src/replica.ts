@@ -19,6 +19,9 @@ export class ReplicaStaleReadError extends Error {}
 
 export interface SnapshotPage extends ReplicaPosition {
   readonly snapshotId: string;
+  /** Server authority metadata; both are required if either is supplied. */
+  readonly scope?: string;
+  readonly generation?: string;
   readonly rows: readonly ReplicaRow[];
   readonly nextAfter?: string;
 }
@@ -164,9 +167,14 @@ function snapshotOf(page: SnapshotPage, limits: Limits): SnapshotPage {
   ) {
     throw new ReplicaProtocolError("Continuation must identify the last row");
   }
+  const authority =
+    page.scope !== undefined || page.generation !== undefined
+      ? fenceOf({ scope: page.scope!, generation: page.generation! })
+      : undefined;
   return {
     ...position,
     snapshotId,
+    ...(authority ?? {}),
     rows,
     ...(page.nextAfter !== undefined ? { nextAfter: page.nextAfter } : {}),
   };
@@ -451,6 +459,14 @@ export class BindingReplica {
   }
   async beginSnapshot(raw: SnapshotPage): Promise<StagedReplica> {
     const page = snapshotOf(raw, this.limits);
+    if (
+      page.scope !== undefined &&
+      !sameFence(
+        { scope: page.scope, generation: page.generation! },
+        this.fence,
+      )
+    )
+      throw new ReplicaFenceError("Snapshot authority does not match binding");
     if (page.rows.length > this.limits.maxRows)
       throw new ReplicaLimitError("Replica row limit exceeded");
     return this.withBinding(async (tx, record) => {
@@ -482,6 +498,14 @@ export class BindingReplica {
     raw: SnapshotPage,
   ): Promise<StagedReplica> {
     const page = snapshotOf(raw, this.limits);
+    if (
+      page.scope !== undefined &&
+      !sameFence(
+        { scope: page.scope, generation: page.generation! },
+        this.fence,
+      )
+    )
+      throw new ReplicaFenceError("Snapshot authority does not match binding");
     stringOf(requestedAfter, "requested continuation");
     return this.withBinding(async (tx, record) => {
       const staged = this.stage(record, slot);

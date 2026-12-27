@@ -329,6 +329,37 @@ describe("grouped replica protocol", () => {
     expect((await second.status()).needsSnapshot).toBe(true);
     expect((await replica.status()).needsSnapshot).toBe(false);
   });
+  it("purges a denied binding and validates explicit server snapshot authority", async () => {
+    const { principal, replica } = await setup();
+    const other = await principal.openBinding("other", {
+      scope: "other",
+      generation: "generation-1",
+    });
+    await expect(
+      replica.beginSnapshot({
+        ...snapshot(1, [row("bad", 1)]),
+        scope: "warehouse-a",
+        generation: "wrong",
+      }),
+    ).rejects.toThrow(ReplicaFenceError);
+    const stage = await replica.beginSnapshot({
+      ...snapshot(1, [row("a", 1)]),
+      ...fence,
+    });
+    await replica.activateSnapshot(stage.slot, pos(1));
+    await activate(other, 1, [row("b", 1)]);
+    const group = await GroupedReplicaConnection.open([
+      { id: "a", replica },
+      { id: "b", replica: other },
+    ]);
+    expect(
+      await group.consume({ event: "denied", data: { subscriptionId: "a" } }),
+    ).toEqual({ subscriptionId: "a", kind: "denied" });
+    await expect(replica.status()).rejects.toThrow(ReplicaFenceError);
+    expect(await rows(other)).toEqual([row("b", 1)]);
+    const reauthorized = await principal.openBinding("stock", fence);
+    expect((await reauthorized.status()).active).toBeNull();
+  });
   it("an obsolete connection reset cannot invalidate a newer durable cursor", async () => {
     const { replica } = await setup();
     await activate(replica, 0, []);

@@ -22,14 +22,23 @@ describe("grouped row SSE HTTP contract", () => {
     const reader: RowCollectionReader = {
       createSnapshot: async (scope) => ({
         snapshotId: "snap",
+        scope,
+        generation: "generation-a",
         cursor: `${scope}-0`,
         revision: "0",
         rows: [],
         nextAfter: "a",
       }),
-      readSnapshotPage: async (_scope, id, after) =>
+      readSnapshotPage: async (scope, id, after) =>
         id === "snap" && after === "a"
-          ? { snapshotId: "snap", cursor: "a-0", revision: "0", rows: [] }
+          ? {
+              snapshotId: "snap",
+              scope,
+              generation: "generation-a",
+              cursor: "a-0",
+              revision: "0",
+              rows: [],
+            }
           : undefined,
       readAfter: async (scope, cursor) => {
         calls.push([scope, cursor]);

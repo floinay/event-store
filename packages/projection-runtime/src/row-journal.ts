@@ -16,6 +16,8 @@ export type RowChangePage =
   | { type: "resync" };
 export interface RowSnapshotPage {
   snapshotId: string;
+  scope: string;
+  generation: string;
   cursor: string;
   revision: string;
   rows: CollectionRow[];
@@ -392,6 +394,8 @@ export class PostgresRowCollection implements RowCollectionReader {
       }));
     return {
       snapshotId,
+      scope,
+      generation: first.generation_id,
       cursor: makeCursor(
         this.projection,
         scope,

@@ -1,6 +1,8 @@
 import {
   BindingReplica,
   ReplicaLimitError,
+  ReplicaFenceError,
+  ReplicaSessionExpired,
   ReplicaProtocolError,
 } from "./replica.js";
 import type { RowChange } from "./replica.js";
@@ -27,7 +29,7 @@ export type GroupedReplicaEvent =
       };
     }
   | {
-      readonly event: "resync";
+      readonly event: "resync" | "denied";
       readonly data: { readonly subscriptionId: string };
     };
 export type GroupedReplicaResult =
@@ -38,7 +40,10 @@ export type GroupedReplicaResult =
       readonly applied: number;
       readonly duplicates: number;
     }
-  | { readonly subscriptionId: string; readonly kind: "resync" | "obsolete" };
+  | {
+      readonly subscriptionId: string;
+      readonly kind: "resync" | "obsolete" | "denied";
+    };
 
 interface ConnectionEntry {
   replica: BindingReplica;
@@ -119,6 +124,22 @@ export class GroupedReplicaConnection {
     const subscriptionId = frame.data.subscriptionId;
     const entry = this.entries.get(subscriptionId);
     if (!entry) throw new ReplicaProtocolError("Unexpected subscription ID");
+    if (frame.event === "denied") {
+      entry.resync = true;
+      // Explicit server authorization denial purges the current binding and
+      // fences its old handles. Other principal bindings remain untouched.
+      try {
+        await entry.replica.rebind(entry.replica.fence);
+      } catch (error) {
+        if (
+          error instanceof ReplicaFenceError ||
+          error instanceof ReplicaSessionExpired
+        )
+          return { subscriptionId, kind: "obsolete" };
+        throw error;
+      }
+      return { subscriptionId, kind: "denied" };
+    }
     if (entry.resync) return { subscriptionId, kind: "resync" };
     if (frame.event === "resync") {
       const marked = await entry.replica.requireSnapshot(entry.position);
@@ -210,7 +231,7 @@ export async function consumeGroupedReplicaStream(
     const value = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
     if (value === "") {
       if (data.length > 0) {
-        if (event !== "changes" && event !== "resync")
+        if (event !== "changes" && event !== "resync" && event !== "denied")
           throw new ReplicaProtocolError("Unexpected grouped SSE event");
         let payload: unknown;
         try {
