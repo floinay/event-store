@@ -91,6 +91,9 @@ suite("Kafka replay batch adapter", () => {
     const second = Array.from({ length: 32 }, (_, i) =>
       event(aggregateId, first.length + i + 1),
     );
+    const afterCrash = Array.from({ length: 8 }, (_, i) =>
+      event(aggregateId, first.length + second.length + i + 1),
+    );
     const aborted = event(aggregateId, 1000);
     await pool.query(
       "CREATE SCHEMA replay_batch_adapter_test; CREATE TABLE replay_batch_adapter_test.events(event_id uuid PRIMARY KEY, sequence bigserial)",
@@ -206,10 +209,11 @@ suite("Kafka replay batch adapter", () => {
       await transactional.send({ topic, messages: [kafkaMessage(aborted)] });
       await transactional.abort();
       await producer.send({ topic, messages: second.map(kafkaMessage) });
-      const finalEnd = await high();
-      expect(finalEnd).toBeGreaterThan(firstEnd + BigInt(second.length));
+      const secondEnd = await high();
+      expect(secondEnd).toBeGreaterThan(firstEnd + BigInt(second.length));
       let inBatch = false;
       let crashReached = false;
+      let crashBoundary: bigint | undefined;
       const crashRunner = new ProjectionTransactionRunner(
         pool,
         identity,
@@ -230,6 +234,7 @@ suite("Kafka replay batch adapter", () => {
         .spyOn(crashRunner, "processBatch")
         .mockImplementation(async (records, handler, options) => {
           inBatch = true;
+          crashBoundary = records.at(-1)!.offset + 1n;
           try {
             return await crashOriginal(records, handler, options);
           } finally {
@@ -237,11 +242,41 @@ suite("Kafka replay batch adapter", () => {
           }
         });
       consumer = await adapter(crashRunner).start();
-      await eventually(async () => crashReached);
+      await eventually(
+        async () =>
+          crashReached &&
+          consumer!
+            .paused()
+            .some(
+              (assignment) =>
+                assignment.topic === topic && assignment.partitions.includes(0),
+            ),
+      );
       expect(crashSpy).toHaveBeenCalled();
       const committedAfterCrash = (await checkpoint.nextOffset(topic, 0))!;
+      // Check the exact batch commit boundary, not how many records the broker
+      // happened to coalesce into a fetch. No acknowledgement may follow the
+      // simulated process termination.
+      expect(committedAfterCrash).toBe(crashBoundary);
       expect(committedAfterCrash).toBeGreaterThan(firstEnd);
+      expect(committedAfterCrash).toBeLessThanOrEqual(secondEnd);
+      const kafkaBeforeRestart = await admin.fetchOffsets({
+        groupId,
+        topics: [topic],
+      });
+      expect(BigInt(kafkaBeforeRestart[0]!.partitions[0]!.offset)).toBeLessThan(
+        committedAfterCrash,
+      );
+      const committedModel = await model();
+      // Always create a pending tail after the crash. This tests that even a
+      // client which dispatches another callback cannot advance the failed
+      // adapter, including when the crash batch ended the preloaded wave.
+      await producer.send({ topic, messages: afterCrash.map(kafkaMessage) });
+      const finalEnd = await high();
       expect(committedAfterCrash).toBeLessThan(finalEnd);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(await checkpoint.nextOffset(topic, 0)).toBe(committedAfterCrash);
+      expect(await model()).toEqual(committedModel);
       await consumer.disconnect();
       consumer = undefined;
 
@@ -252,7 +287,7 @@ suite("Kafka replay batch adapter", () => {
         async () => (await checkpoint.nextOffset(topic, 0)) === finalEnd,
       );
       expect(await model()).toEqual(
-        [...first, ...second].map((stored) => stored.eventId),
+        [...first, ...second, ...afterCrash].map((stored) => stored.eventId),
       );
       expect((await model()).includes(aborted.eventId)).toBe(false);
       expect(
