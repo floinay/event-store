@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { uuidv7 } from "@event-store/contracts";
@@ -233,21 +234,25 @@ suite("real PostgreSQL source backfill page size comparison", () => {
     );
     const version = (await pool.query<{ version: string }>("SELECT version()"))
       .rows[0]?.version;
-    console.log(
-      JSON.stringify(
-        {
-          benchmark:
-            "same committed synthetic source history, cold-to-warm sequential order; capture excluded from fold throughput",
-          node: process.version,
-          arch: process.arch,
-          postgres: version,
-          streamCount,
-          recordsPerStream,
-          measurements,
-        },
-        null,
-        2,
-      ),
+    const result = JSON.stringify(
+      {
+        benchmark:
+          "same committed synthetic source history, cold-to-warm sequential order; capture excluded from fold throughput",
+        node: process.version,
+        arch: process.arch,
+        postgres: version,
+        streamCount,
+        recordsPerStream,
+        measurements,
+      },
+      null,
+      2,
     );
+    if (process.env.SOURCE_BACKFILL_BENCHMARK_OUTPUT)
+      writeFileSync(
+        process.env.SOURCE_BACKFILL_BENCHMARK_OUTPUT,
+        result + "\n",
+      );
+    console.log(result);
   }, 180_000);
 });
