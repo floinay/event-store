@@ -155,7 +155,7 @@ async function pruneLocked(
   // Journal deletions and floor update share this transaction. The bounded
   // chunk avoids turning expiry of a busy snapshot into one huge DELETE.
   await client.query(
-    `WITH doomed AS (SELECT revision FROM projection_runtime.row_journal WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 AND revision<=$4::bigint ORDER BY revision LIMIT 1000), removed AS (DELETE FROM projection_runtime.row_journal j USING doomed d WHERE j.projection_name=$1 AND j.generation_id=$2 AND j.scope_key=$3 AND j.revision=d.revision RETURNING j.revision) UPDATE projection_runtime.row_heads SET floor=GREATEST(floor,COALESCE((SELECT MAX(revision) FROM removed),floor)) WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3`,
+    `WITH doomed AS (SELECT revision FROM projection_runtime.row_journal WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 AND revision<=$4::bigint ORDER BY revision LIMIT 1000), removed AS (DELETE FROM projection_runtime.row_journal j USING doomed d WHERE j.projection_name=$1 AND j.generation_id=$2 AND j.scope_key=$3 AND j.revision=d.revision RETURNING j.revision) UPDATE projection_runtime.row_heads SET floor=GREATEST(floor,COALESCE((SELECT MAX(revision) FROM removed),floor)) WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 AND EXISTS (SELECT 1 FROM removed)`,
     [...bindingArgs(identity, scope), rows[0]!.floor],
   );
 }
@@ -187,29 +187,44 @@ export async function updateProjectionRows(
       throw new Error("row state must be JSON and at most 64 KiB");
     return { ...mutation, json };
   });
+  const binding = [...bindingArgs(identity, scope)];
   const { rows } = await client.query<{ revision: string }>(
-    `UPDATE projection_runtime.row_heads SET revision=revision+$4::int WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 RETURNING revision::text`,
-    [...bindingArgs(identity, scope), checked.length],
+    checked.length === 0
+      ? "SELECT revision::text FROM projection_runtime.row_heads WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3"
+      : "UPDATE projection_runtime.row_heads SET revision=revision+$4::int WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 RETURNING revision::text",
+    checked.length === 0 ? binding : [...binding, checked.length],
   );
   const latest = rows[0]!.revision;
-  const start = BigInt(latest) - BigInt(checked.length);
-  for (const [index, mutation] of checked.entries()) {
-    const revision = (start + BigInt(index) + 1n).toString();
-    const args = [...bindingArgs(identity, scope), mutation.entityId];
-    if (mutation.kind === "upsert")
-      await client.query(
-        `INSERT INTO projection_runtime.row_values(projection_name,generation_id,scope_key,entity_id,revision,state) VALUES ($1,$2,$3,$4,$5,$6::jsonb) ON CONFLICT(projection_name,generation_id,scope_key,entity_id) DO UPDATE SET revision=EXCLUDED.revision,state=EXCLUDED.state`,
-        [...args, revision, mutation.json],
-      );
-    else
-      await client.query(
-        "DELETE FROM projection_runtime.row_values WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 AND entity_id=$4",
-        args,
-      );
-    await client.query(
-      `INSERT INTO projection_runtime.row_journal(projection_name,generation_id,scope_key,entity_id,revision,kind,state) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
-      [...args, revision, mutation.kind, mutation.json],
+  if (checked.length !== 0) {
+    const start = (BigInt(latest) - BigInt(checked.length)).toString();
+    // A binding is locked and entity IDs in this batch are unique. The
+    // upserts/deletes below therefore touch disjoint keys. Ordinality fixes
+    // the journal revision order independently of the database's write order.
+    // Pass already-validated JSON as text: JSON null (upsert state) must not
+    // become SQL NULL, which is reserved for a tombstone.
+    const payload = JSON.stringify(
+      checked.map(({ entityId, kind, json }) => ({ entityId, kind, json })),
     );
+    const written = await client.query(
+      `WITH incoming AS MATERIALIZED (
+        SELECT item->>'entityId' AS entity_id,item->>'kind' AS kind,
+          (item->>'json')::jsonb AS state,$4::bigint+ordinality AS revision
+        FROM jsonb_array_elements($5::jsonb) WITH ORDINALITY AS entries(item,ordinality)
+      ), upserted AS (
+        INSERT INTO projection_runtime.row_values(projection_name,generation_id,scope_key,entity_id,revision,state)
+        SELECT $1,$2,$3,entity_id,revision,state FROM incoming WHERE kind='upsert'
+        ON CONFLICT(projection_name,generation_id,scope_key,entity_id)
+        DO UPDATE SET revision=EXCLUDED.revision,state=EXCLUDED.state RETURNING 1
+      ), deleted AS (
+        DELETE FROM projection_runtime.row_values v USING incoming i
+        WHERE v.projection_name=$1 AND v.generation_id=$2 AND v.scope_key=$3
+          AND v.entity_id=i.entity_id AND i.kind='delete' RETURNING 1
+      ) INSERT INTO projection_runtime.row_journal(projection_name,generation_id,scope_key,entity_id,revision,kind,state)
+        SELECT $1,$2,$3,entity_id,revision,kind,state FROM incoming`,
+      [...binding, start, payload],
+    );
+    if (written.rowCount !== checked.length)
+      throw new Error("incomplete row journal mutation batch");
   }
   await pruneLocked(client, identity, scope, latest, policy);
   return makeCursor(identity.name, scope, identity.generationId, latest);
