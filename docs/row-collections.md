@@ -45,8 +45,8 @@ single deployed retention policy per binding.
 
 `PostgresRowCollection.createSnapshot(scope)` allocates a bounded lease and
 copies current rows at one revision under the binding lock. The first page
-contains a cursor for that **same** generation/scope/revision and a continuation
-key. `readSnapshotPage(scope, snapshotId, nextAfter, limit)` reads the next
+contains explicit authoritative scope/generation metadata, a cursor for that
+**same** generation/scope/revision, and a continuation key. `readSnapshotPage(scope, snapshotId, nextAfter, limit)` reads the next
 stable keyset page. Live changes arriving between pages do not change their
 contents; even an empty snapshot includes a revision-zero cursor.
 
@@ -99,7 +99,9 @@ under a collection namespace. It provides:
 
 Each `changes` SSE frame carries `{subscriptionId, cursor, changes}`; each
 change has its own row revision and cursor. `resync` or `denied` affects just
-the specified subscription. A client reconnects by posting its complete
+the specified subscription. The linked [browser replica](row-replica.md)
+validates explicit snapshot authority, invalidates a single binding on reset
+and purges its local rows/handles on authorization denial. A client reconnects by posting its complete
 membership with **each binding's last durably applied cursor**, never a global
 `Last-Event-ID` that might skip progress in a different scope. The server polls
 one bounded page per binding in each round, awaits socket drain or disconnects,

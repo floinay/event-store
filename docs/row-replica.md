@@ -6,7 +6,7 @@
 
 The server owns canonical rows and their ordering. The client is a **read replica**, not a second event store or an offline command queue. One binding is scoped by an authenticated principal, an application-chosen binding ID, and a server-authoritative `{ scope, generation }` fence. A string cursor is opaque; a decimal revision is independently checked and must be contiguous for new row changes. The client does not infer generation or authorization from cursor contents.
 
-- A stable snapshot page is `{ snapshotId, cursor, revision, rows, nextAfter? }`. Rows contain `{ entityId, revision, state }`; a continuation token identifies the page's final entity ID. All pages of one snapshot share its ID and base position. An empty snapshot at revision `0` is valid.
+- A stable snapshot page is `{ snapshotId, scope, generation, cursor, revision, rows, nextAfter? }`. The public row server supplies authoritative scope/generation metadata, validated against the binding; custom trusted transports may omit both if their authority is provided separately. Rows contain `{ entityId, revision, state }`; a continuation token identifies the page's final entity ID. All pages of one snapshot share its ID and base position. An empty snapshot at revision `0` is valid.
 - A change is `{ kind: 'upsert', entityId, revision, cursor, state }` or `{ kind: 'delete', entityId, revision, cursor }`. One accepted new revision advances the cursor. A tombstone deletes its row; absence is not sufficient to advance the cursor without the corresponding change.
 - Replay of older revisions is ignored after validation, so transport redelivery cannot reapply them. A conflicting cursor at the current revision or a noncontiguous next revision requires resnapshot; there is no unbounded journal of historical cursor hashes in the client. The transport must be authenticated and trusted to map each older revision to its immutable event.
 - All writes to rows and the cursor occur in the same IndexedDB transaction. A change batch is planned for continuity **before** it writes a row. Failed writes or row limits abort the entire transaction. A gap sets `needsSnapshot` without applying a valid-looking prefix.
@@ -53,8 +53,8 @@ const storage = await IndexedDbReplicaStorage.open();
 const cache = new RowReplica(storage);
 const principal = await cache.openPrincipal(verifiedPrincipalId);
 const stock = await principal.openBinding("stock-view", {
-  scope: verifiedScope,
-  generation: verifiedGeneration,
+  scope: firstPage.scope,
+  generation: firstPage.generation,
 });
 
 // First complete, stable server snapshot. Keep an existing active view intact.
@@ -79,6 +79,8 @@ await consumeGroupedReplicaStream("/api/row-feed/group", group, {
   signal: connectionAbortController.signal,
   onResult: (result) => {
     if (result.kind === "resync") requestFreshSnapshot(result.subscriptionId);
+    if (result.kind === "denied")
+      hideUnauthorizedCollection(result.subscriptionId);
   },
 });
 ```
@@ -91,7 +93,7 @@ Three IndexedDB stores contain principal-session epochs, binding metadata and ro
 
 A generation/scope mismatch cannot write to an existing binding by calling `openBinding` again. The authorized application must explicitly use `rebind(nextFence)` on the current handle, which atomically clears rows, increments the binding incarnation, and invalidates all prior handles. Calling `rebind` with the same fence also clears the binding after authorization denial. On logout, `principal.logout()` increments the persisted principal epoch and deletes that principal's data in one transaction; queued writes or older handles cannot resurrect it. Another authenticated principal's rows remain independent. Opening a new principal epoch is allowed only after checking the actual login state. This is local cache isolation, not an authentication or authorization mechanism and not encrypted storage; any script executing in the application origin may access IndexedDB. Logout must also abort network work and revoke server authentication. If authority cannot be confirmed, the app must hide cache data until reauthorized (or purge it); neither a cursor nor a previous successful request is a credential.
 
-The [`GroupedReplicaConnection`](../packages/row-replica/src/grouped.ts) routes a bounded immutable membership by subscription ID. Its stream helper POSTs `{ subscriptions: [{ id, scope, cursor }] }` and consumes `changes` and `resync` SSE events; a complete frame must terminate before application. It validates a frame's cursor against its last change, bounds frame size, drops an incomplete trailing frame, and never sends a global Last-Event-ID. A reset marks that binding only; a reset from an obsolete cursor cannot invalidate a newer committed view. Reconnect opens a new connection from per-binding durable cursors. Multi-tab **storage writes** are serialized: duplicate deliveries cannot advance twice. One network owner per binding (e.g. Web Locks or application leadership), retries/backoff, refresh credentials, transport timeout/recovery, admission expiry, persistent storage consent and cross-tab UI signaling remain application responsibilities; the library does not initiate a background connection or query the server automatically.
+The [`GroupedReplicaConnection`](../packages/row-replica/src/grouped.ts) routes a bounded immutable membership by subscription ID. Its stream helper POSTs `{ subscriptions: [{ id, scope, cursor }] }` and consumes `changes`, `resync` and `denied` SSE events; a complete frame must terminate before application. It validates a frame's cursor against its last change, bounds frame size, drops an incomplete trailing frame, and never sends a global Last-Event-ID. A reset marks that binding only; an explicit denial atomically purges its rows and invalidates prior binding handles (including other tabs), while leaving other bindings intact. a reset from an obsolete cursor cannot invalidate a newer committed view. Reconnect opens a new connection from per-binding durable cursors. Multi-tab **storage writes** are serialized: duplicate deliveries cannot advance twice. One network owner per binding (e.g. Web Locks or application leadership), retries/backoff, refresh credentials, transport timeout/recovery, admission expiry, persistent storage consent and cross-tab UI signaling remain application responsibilities; the library does not initiate a background connection or query the server automatically.
 
 The native IndexedDB adapter requests strict durability, subject to the browser/storage implementation. State per row, page/batch sizes, total rows, snapshot page count and SSE frame bytes are bounded. Native keyset reads use an IndexedDB cursor rather than loading the collection into an in-memory map. The reference memory adapter intentionally clones complete state for rollback, so it is not suitable for large durable collections. This generic cache exposes keyset reads, not application-specific collection filtering, search indexes, schema generation or business/UI requirements.
 

@@ -435,3 +435,12 @@ architecture](typed-dispatch-and-backfill.md) for the explicit-save versioning,
 shared projection delivery and fixed source-manifest backfill APIs. The
 [capability map](capabilities.md) joins these runtime boundaries into a
 standalone source-to-client flow.
+
+## Durable browser replicas
+
+The framework-free [row replica package](row-replica.md) persists staged and
+active rows, per-binding cursors and the verified scope/generation identity in
+IndexedDB. Grouped delivery resumes from each committed binding cursor. A
+server denial purges its binding and fences old handles; logout revokes all
+bindings for the principal. The application remains responsible for verified
+session/admission and network leadership.
