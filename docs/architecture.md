@@ -427,3 +427,11 @@ The [row collection architecture](row-collections.md) extends the bounded
 whole-scope feed with incremental row journals, tombstones, stable snapshot
 pages and multiplexed per-binding SSE. It remains a generic public reference,
 not a collection of application-specific read schemas.
+
+## Versioned aggregates, typed delivery and source backfill
+
+See the [aggregate lifecycle](aggregate-versioning.md) and [typed dispatch
+architecture](typed-dispatch-and-backfill.md) for the explicit-save versioning,
+shared projection delivery and fixed source-manifest backfill APIs. The
+[capability map](capabilities.md) joins these runtime boundaries into a
+standalone source-to-client flow.
