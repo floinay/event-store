@@ -50,3 +50,41 @@ temporary private placeholder-version tarballs of the built contracts,
 aggregate SDK and browser replica, with all dependencies provided locally.
 It demonstrates external import/typecheck feasibility, not formal installable
 release metadata for these or the remaining server-side workspace packages.
+
+## Representative full-stack caller contract
+
+[Versioned caller integration](../tests/integration/versioned-caller-contract.test.ts)
+exercises the public aggregate and PostgreSQL append/read APIs together with a
+real typed projection runtime, fixed source manifest, fenced generation
+activation, shared Kafka delivery and authenticated local HTTP row feed.
+The test uses one synthetic document; application-specific permissions and
+business semantics remain outside the generic library.
+
+| Caller action                | Public API / checked behavior                                                                                                                                                                              |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Load a versioned aggregate   | `createVersionedAggregate`, `load`, `readStream`: immutable published history and current stream revision                                                                                                  |
+| Draft/save/publish           | `prepare`, `beginEdit`, `append`: explicit saves, stale stream revision rejected, identical request ID returns the same result                                                                             |
+| Define one projection        | `defineEventDescriptor`, `onProjectionEvents`, `createTypedProjectionRuntime`: validated event union and one bootstrap/live dispatcher; the caller owns its transactional domain fold                      |
+| Rebuild and activate         | `captureSourceManifest`, `createSourceBackfill`, `activateSourceManifest`: bounded resumable pages, hidden building generation, source/checksum proof and seeded live offsets                              |
+| Read and follow publications | `PostgresRowCollection`, `createRowCollectionHandler`: authenticated snapshot, real grouped SSE changes, disconnect/resume from the caller's durable cursor, final snapshot equals reconstructed aggregate |
+
+The previous public append/read, draft and projection APIs remain available;
+these caller steps do not require a breaking public API migration. This example
+uses the public PostgreSQL store directly, not a generated application-specific
+RPC client, code generator, or registry package distribution. It is a
+representative composition contract, not exact drop-in compatibility with an
+external codebase.
+
+Exact tested revision `afaeba3` (2026-12-27): one real integration test passed
+in 75.83 s total on macOS arm64, Node 24.13.1, Docker PostgreSQL 18.4,
+Kafka 4.3.1 and CDC fixture. The test accepts the correct save, refuses the
+stale concurrent save (`40001`), retries duplicate open and publication with
+unchanged result, rebuilds the three historical events, activates only after
+checksum proof, streams publication two, disconnects, receives missed
+publication three on reconnect, and matches the final snapshot/cursor and
+nine-event aggregate stream. The original Docker resource IDs remained intact.
+
+```sh
+npm run build
+RUN_INTEGRATION=true npx vitest run --no-file-parallelism tests/integration/versioned-caller-contract.test.ts
+```
