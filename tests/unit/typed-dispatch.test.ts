@@ -112,4 +112,23 @@ describe("typed exact-identity projection routes", () => {
       ),
     ).toThrow("identity");
   });
+  it("requires a direct-source dispatcher to be bound to only its proven namespace", () => {
+    const route = defineEventRoute(identity, payload, () => undefined);
+    const single = new TypedProjectionDispatcher([route]);
+    expect(() => single.namespaceHandler(identity.namespace)).not.toThrow();
+    expect(() => single.namespaceHandler("elsewhere")).toThrow(
+      "single matching",
+    );
+    const mixed = new TypedProjectionDispatcher([
+      route,
+      defineEventRoute(
+        { ...identity, namespace: "elsewhere" },
+        payload,
+        () => undefined,
+      ),
+    ]);
+    expect(() => mixed.namespaceHandler(identity.namespace)).toThrow(
+      "single matching",
+    );
+  });
 });

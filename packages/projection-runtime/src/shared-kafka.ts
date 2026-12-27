@@ -5,6 +5,7 @@ import {
   ProjectionGenerationError,
   ProjectionIntegrityError,
   ProjectionRetentionError,
+  ProjectionRebalanceError,
   type ConsumedRecord,
   type ProjectionBatchOptions,
   type ProjectionBatchResult,
@@ -129,6 +130,7 @@ export class SharedProjectionFanout {
       const identity = key(target.runner.projectionIdentity);
       if (
         seen.has(identity) ||
+        identity === key(projectionIdentity) ||
         identity !== key(target.checkpoint.projectionIdentity)
       )
         throw new ProjectionIntegrityError(
@@ -205,7 +207,10 @@ export class SharedProjectionFanout {
     await this.assertBound(record.topic);
     let processed = false;
     for (const target of this.#targets) {
-      options.abortSignal?.throwIfAborted();
+      if (options.abortSignal?.aborted)
+        throw new ProjectionRebalanceError(
+          "shared projection assignment was revoked",
+        );
       try {
         const result = await target.runner.process(record, target.apply, {
           ...options,

@@ -8,6 +8,7 @@ import {
   ProjectionCheckpointStore,
   ProjectionGenerationError,
   ProjectionIntegrityError,
+  ProjectionHandlerTimeoutError,
   ProjectionTransactionRunner,
   type ConsumedRecord,
   type ProjectionHandler,
@@ -189,6 +190,19 @@ export class SourceBackfill {
   ): Promise<void> {
     const client = await this.pool.connect();
     let discard = false;
+    const hookAbort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let rejectAbort!: (error: unknown) => void;
+    const aborted = new Promise<never>((_, reject) => {
+      rejectAbort = reject;
+    });
+    void aborted.catch(() => undefined);
+    const abortHook = () => {
+      hookAbort.abort();
+      rejectAbort(signal.reason ?? new Error("source bootstrap aborted"));
+    };
+    if (signal.aborted) abortHook();
+    else signal.addEventListener("abort", abortHook, { once: true });
     // A timeout may terminate the physical PostgreSQL connection.
     const absorbError = () => undefined;
     client.on("error", absorbError);
@@ -225,7 +239,28 @@ export class SourceBackfill {
             "source manifest has unprocessed rows",
           );
         signal.throwIfAborted();
-        await this.options.afterBootstrap?.(client, signal);
+        if (this.options.afterBootstrap) {
+          const timeout = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              hookAbort.abort();
+              reject(
+                new ProjectionHandlerTimeoutError(
+                  "afterBootstrap exceeded transaction timeout",
+                ),
+              );
+            }, this.#timeout);
+          });
+          try {
+            await Promise.race([
+              this.options.afterBootstrap(client, hookAbort.signal),
+              timeout,
+              aborted,
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+            timer = undefined;
+          }
+        }
         signal.throwIfAborted();
         await client.query(
           "UPDATE projection_runtime.source_manifests SET ready_at=clock_timestamp() WHERE projection_name=$1 AND generation_id=$2",
@@ -235,12 +270,17 @@ export class SourceBackfill {
       signal.throwIfAborted();
       await client.query("COMMIT");
     } catch (error) {
-      discard = (error as { code?: unknown }).code === "25P04";
+      discard =
+        (error as { code?: unknown }).code === "25P04" ||
+        hookAbort.signal.aborted ||
+        signal.aborted;
       await client.query("ROLLBACK").catch(() => {
         discard = true;
       });
       throw error;
     } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      signal.removeEventListener("abort", abortHook);
       if (discard)
         client.release(new Error("source bootstrap transaction interrupted"));
       else {

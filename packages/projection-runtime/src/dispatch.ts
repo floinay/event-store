@@ -105,6 +105,7 @@ export function defineEventRoute<
 /** Unowned identities are clean skips; an owned but unknown version is poison. */
 export class TypedProjectionDispatcher {
   readonly #routes = new Map<string, Map<number, EventRoute>>();
+  readonly #namespaces = new Set<string>();
 
   constructor(routes: readonly EventRoute[]) {
     if (routes.length === 0)
@@ -112,6 +113,7 @@ export class TypedProjectionDispatcher {
     for (const route of routes) {
       if (route[routeBrand] !== true)
         throw new TypeError("unregistered route token");
+      this.#namespaces.add(route.identity.namespace);
       const key = identityKey(route.identity);
       const versions = this.#routes.get(key) ?? new Map<number, EventRoute>();
       if (versions.has(route.identity.schemaVersion))
@@ -125,6 +127,19 @@ export class TypedProjectionDispatcher {
     event: Pick<StoredEvent, "namespace" | "aggregateType" | "eventName">,
   ): boolean {
     return this.#routes.has(identityKey(event));
+  }
+
+  /** Direct-source activation proves completeness for exactly one namespace.
+   * Refuse a multi-namespace route set rather than claim a complete model. */
+  namespaceHandler(
+    namespace: string,
+    phase: ProjectionPhase = "live",
+  ): ProjectionHandler {
+    if (this.#namespaces.size !== 1 || !this.#namespaces.has(namespace))
+      throw new TypeError(
+        "explicit namespace handler requires a single matching route namespace",
+      );
+    return this.handler(phase);
   }
 
   handler(phase: ProjectionPhase = "live"): ProjectionHandler {

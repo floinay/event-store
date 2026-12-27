@@ -49,8 +49,7 @@ handler. Delivery of one record goes through all members sequentially. They
 commit independently: if a later target fails, the earlier transaction stays
 committed and retry deduplicates it. Kafka acknowledgement advances only
 when every member has committed; restart/rebalance aligns at the minimum
-member checkpoint. A shared-group failure stops the partition instead of
-silently abandoning a member.
+member checkpoint. A shared-group failure exhausts bounded retries, records the group failure and publishes a DLQ record; it then pauses the partition and throws without acknowledging the failed offset. A repaired process resumes from the minimum durable checkpoint, not the DLQ position.
 
 ```mermaid
 sequenceDiagram
@@ -132,19 +131,32 @@ namespace, maxEvents)`. Capture is idempotent per generation and namespace;
    database storage, statement timeout and retention/cleanup explicitly. No
    automatic deletion of retained manifests is implemented.
 3. Use `SourceBackfill` with a `ProjectionTransactionRunner` for the same
-   generation, `dispatcher.handler("bootstrap")`, and optional
+   generation, `dispatcher.namespaceHandler(namespace, "bootstrap")`, and optional
    `afterBootstrap` (transaction-local DB writes only). Call `runPage()` until
    `ready` is true; repeat after a restart, preserving the same identity and
    manifest. Each page atomically applies its inbox/model/checkpoint using the
    normal batch primitive. The manifest's ready marker commits only after its
    complete checkpoint and successful after-bootstrap hook. Concurrent
    completion attempts serialize on the manifest row; rollback permits retry.
-4. This proves **fixed historical set completeness**, not active live readiness.
-   The generation remains building. No automatic activation, online catch-up,
-   or Kafka handoff from this source-scan mode is claimed. The existing
-   independent replay-to-live proof uses a canonical replay topic and remains
-   the activation path for that mode. A direct manifest whose source receives
-   later writes needs a separately proven overlap/reconciliation protocol.
+4. The ready marker proves **fixed historical set completeness**, not active
+   live readiness. The generation remains building until a separate verified
+   activation. To switch a single-namespace model, the operator explicitly
+   quiesces source writers before capture and calls
+   `ReplayCoordinator.activateSourceManifest(identity, verification)` with the
+   namespace, verified live cluster epoch and independent full-fold checksum.
+   The coordinator reuses the replay activation's source-table/generation
+   fence, requires the durable ready marker and exact ordinal checkpoint,
+   reconciles every current namespace source ID and hash to the fixed manifest
+   and committed inbox, checks failure state and checksums, then captures the
+   canonical Kafka topic's retained low watermarks and epoch under the same
+   fence before retiring/activating. A source event committed after capture
+   causes refusal, even if its event number is older. Rebuild a fresh
+   generation under source quiescence; a stale fixed manifest cannot be
+   silently extended. This is a bounded write-pause workflow, not an online
+   catch-up protocol or zero-downtime guarantee. The live dispatcher must use
+   `namespaceHandler(namespace)` with only the proven namespace; unrelated
+   namespace traffic is checkpointed but never applied. The existing
+   replay-to-live proof remains a separate path for replay-topic rebuilds.
 
 Handlers must confine effects to the transaction and respect source order;
 external effects or business-specific cross-stream order guarantees are out
@@ -161,5 +173,5 @@ CDC tail or unbounded SQL scan with a commit-order promise.
 
 The real integration tests require Docker PostgreSQL/Kafka/CDC. Run with
 `RUN_INTEGRATION=true npx vitest run --no-file-parallelism tests/integration/source-manifest.test.ts tests/integration/shared-kafka-dispatch.test.ts tests/integration/replay-coordinator.test.ts`
-after building. Test code is not evidence of execution; record exact executed
+after building. The [direct activation integration](../tests/integration/source-manifest-activation.test.ts) separately checks incomplete/stale manifest refusal, canonical hash/checksum mismatch, activated epoch and offsets, and actual post-switch live events. Test code is not evidence of execution; record exact executed
 revision/environment/results separately.
