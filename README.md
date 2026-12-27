@@ -69,8 +69,11 @@ that proof.
 
 This is a standalone repository/workspace reference, not a published npm
 package. Workspace packages are intentionally `private`; consumers can clone
-and build the repository. A registry release requires a separate versioned
-public API, dependency review and packaging acceptance. See
+and build the repository. The original manifests have no formal package
+version. `npm run test:local-consumer` tests a temporary private SDK tarball
+slice and explicitly does not publish or version the real workspace.
+A registry release requires a separate versioned public API, dependency
+review and packaging acceptance. See
 [capability map](docs/capabilities.md), [validation and release boundaries](docs/reliability-evidence.md).
 
 ## Synthetic inventory demo

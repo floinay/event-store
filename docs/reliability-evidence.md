@@ -303,3 +303,81 @@ resources were removed. The combined cloud run passed 91 tests with 112
 integration/performance cases skipped, plus build and lint. These are
 functional test fixture results, not production throughput, zero-downtime,
 or global cross-stream commit-order measurements.
+
+## Final integrated runtime and native browser validation
+
+Exact runtime revision `cac2bcb27ad2a3a58d87220e6d72ccccbb00452e` ran on Apple
+Silicon Mac, Node 24.13.1, npm 11.8.0, Docker Desktop 29.7.2 (Linux/arm64),
+PostgreSQL 18.4, Kafka 4.3.1 and Chrome 159.0.8154.113 arm64. Locked dependency
+installation and build passed (Node pin warning; npm audit continued to report
+25 existing dependency findings). The following exact commands passed:
+
+```bash
+npm run build
+RUN_INTEGRATION=true npx vitest run --no-file-parallelism \
+  tests/integration/row-query.test.ts \
+  tests/integration/row-journal.test.ts \
+  tests/integration/source-manifest-activation.test.ts \
+  tests/integration/shared-kafka-dispatch.test.ts \
+  tests/integration/replay-coordinator.test.ts
+RUN_BROWSER_INTEGRATION=true CHROMIUM_PATH=/path/to/installed/chrome \
+  npx vitest run tests/integration/row-replica-browser.test.ts
+```
+
+**9/9 real PostgreSQL/Kafka cases across 5 files passed**, 179.45 seconds total
+(176.54 seconds tests). Included direct source activation's refusal of
+incomplete/stale/forged proof and its successful atomically seeded transport
+identity and live offsets; real shared Kafka delivery refused to acknowledge a
+permanently failing member and did not dispatch subsequent work before repair;
+row snapshot/query/grouped stream behavior and existing replay coordinator
+barrier regressions continued passing.
+
+**1/1 actual Chrome IndexedDB/browser smoke passed**, 1.31 seconds total
+(1.17 seconds test). It used a fresh ephemeral headless profile and local
+synthetic HTTP server, persisted and reopened data, verified rollback,
+duplicate concurrency, grouped cursor reconnect and stale-handle logout
+revocation. The temporary browser process and profile were removed. Combined
+with the real PostgreSQL grouped HTTP tests, this verifies the server and
+browser protocol components. It is not a production browser-to-database load
+or multi-tab network-leadership test. The original Docker resource inventories
+were unchanged: 15 containers (six active), 29 volumes, three networks.
+
+Cloud full test suite at this exact runtime revision: **107 passed**, 115
+integration/browser/performance cases skipped; build, lint, formatting and
+schema checks passed. The independent clean Git checkout of
+`1dc5124cd77150f187d19ee320bf1e9370a20538` (four documentation files changed
+since the runtime revision) passed locked `npm ci`, build, the same **107/115**
+full-suite counts, deterministic inventory demo (duplicate suppressed,
+`replayMatches: true`, 10/4/6 and 5/2/3), lint, formatting, schema and diff
+checks. The working tree remained clean. Cloud Node 24.24.0/npm 11.21.3 differs
+from the repository-pinned Node 24.18.0; no exact-runtime or production SLO is
+claimed.
+
+## Nonpublishing external SDK consumer smoke
+
+The exact source workspace packages remain intentionally private without
+formal package versions. `npm pack --dry-run --json` on the actual SDK and
+row-replica manifests rejects them with `Invalid package, must have name and
+version`. This repository is a **buildable Git workspace**, not an existing
+installable npm release.
+
+Two bounded compatibility checks against the clean checkout passed:
+
+1. A separate non-workspace Node/TypeScript consumer linked to the built Git
+   package directories typechecked and ran public imports from contracts,
+   aggregate SDK and row replica. It prepared a typed aggregate append plan and
+   applied/read a synthetic row via the replica API.
+2. Temporary staged copies of the same compiled SDK, contracts and row-replica
+   JS/declarations used explicitly private placeholder `0.0.0-local-smoke`
+   versions and `dist` exports. All dependency tarballs (locked Zod 4.4.3,
+   Node types and undici types) were supplied locally, an offline consumer
+   install generated a lockfile, strict consumer typecheck/runtime smoke and
+   `npm ls --depth=0` passed. This tests package-boundary feasibility, not a
+   release or a permanent change to package names/versions/exports.
+
+The [local consumer test tool](../tools/check-local-consumer.mjs) reproduces
+that staged smoke with `npm run test:local-consumer` after installing this
+workspace's dependencies. It creates and removes its own temporary directory;
+never publishes or alters the real manifests. Formal versioning, package
+contents/export review, dependency/security/license review and install tests
+for the complete server/runtime distribution remain separate release work.

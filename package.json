@@ -20,6 +20,7 @@
     "lint": "eslint .",
     "format": "prettier --check .",
     "test:json-schema-compat": "node tools/check-json-schema-compatibility.mjs",
+    "test:local-consumer": "npm run build && node tools/check-local-consumer.mjs",
     "migrate": "npm run build && node tools/migrate/dist/index.js",
     "bootstrap": "npm run build && node tools/bootstrap/dist/index.js",
     "reconcile": "npm run build && node tools/reconcile/dist/index.js",

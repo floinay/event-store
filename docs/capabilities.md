@@ -44,3 +44,9 @@ See [reliability evidence](reliability-evidence.md) for exact revisions, test
 commands and verified results. Performance, deployment authorization,
 retention/cleanup schedules, query indexes, infrastructure failure modes,
 package release and production quotas require workload-specific acceptance.
+
+The independent SDK consumer smoke (`npm run test:local-consumer`) uses
+temporary private placeholder-version tarballs of the built contracts,
+aggregate SDK and browser replica, with all dependencies provided locally.
+It demonstrates external import/typecheck feasibility, not formal installable
+release metadata for these or the remaining server-side workspace packages.
