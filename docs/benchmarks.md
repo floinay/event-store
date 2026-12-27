@@ -9,8 +9,8 @@ answer different questions.
 | ------------------------------ | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
 | Durable append ACK             | Client invocation to Event Store ACK                                           | CDC latency test and direct PostgreSQL append benchmark (different entry points) |
 | Commit observation to consumer | Event Store's SQL-completion timestamp to Kafka callback entry, before parsing | CDC latency test                                                                 |
-| Command to consumer            | Command client invocation to first matching Kafka callback                     | Proposed separate measurement                                                    |
-| Consumer to read-model commit  | Consumer receive to durable projection transaction commit                      | Transaction metrics exist; proposed matched-event distribution                   |
+| Command to consumer            | Command client invocation to first matching Kafka callback                     | CDC latency test (monotonic, same producer/consumer test process)                |
+| Consumer to read-model commit  | Consumer receive to durable projection transaction commit                      | Synthetic row-journal benchmark, no Kafka/network component                      |
 | Command to browser             | Command invocation to visible, committed read-model update                     | Proposed end-to-end benchmark                                                    |
 | Historical rebuild             | Start a new generation to validated ready/active generation                    | Proposed separate benchmark                                                      |
 
@@ -161,3 +161,46 @@ The copied module can emit a harmless missing-source-map warning; its
 execution and the benchmark remain valid. Sample profiles are bounded; use
 repeated fixture runs representative of an intended deployment before setting
 performance acceptance thresholds.
+
+## Measured: invocation to first Kafka receipt
+
+The existing [gRPC/CDC test](../tests/performance/cdc-latency.test.ts) now
+records an additional monotonic span from the synthetic command client's gRPC
+invocation to the first matching `read_committed` Kafka callback, before
+parsing. The existing SQL-completion-to-receipt thresholds remain unchanged.
+The invoking client and Kafka callback run in the same test process, so this
+extra span does not require cross-process wall-clock alignment. It is still a
+synthetic gRPC service path, not a production command handler or projection
+transaction measurement.
+
+Exact instrumentation revision `597263afabf5d8359402305b4e10a3ef2a97d3da`,
+same Apple M3 Max/isolated Docker PostgreSQL 18.4 + Kafka 4.3.1 fixture, default
+canonical CDC connector configuration, 200 target events, one event per
+append, 128-byte payload padding, 1,000 stream IDs, no injected fault. One
+bounded run per concurrency profile; concurrent workers may overshoot the
+sample target. Both existing regression checks passed, all expected events
+received and zero physical duplicates observed.
+
+| Concurrency | Events | Invocation→Kafka mean / p50 / p95 / p99 (ms) | Commit→Kafka mean / p95 (ms) | Append ACK p95 (ms) | Achieved received events/s |
+| ----------: | -----: | -------------------------------------------- | ---------------------------- | ------------------: | -------------------------: |
+|           1 |    200 | 23.24 / 22.54 / 36.98 / 42.86                | 20.30 / 33                   |                4.83 |                        272 |
+|           4 |    203 | 58.57 / 57.99 / 89.49 / 95.15                | 55.50 / 86                   |                4.55 |                        832 |
+
+The higher-concurrency profile increased throughput but also accumulated a
+larger delivery wait. The difference is visible in the commit-to-receipt span;
+it is not evidence that the projection SQL changes affect CDC latency. No CDC
+configuration or production latency target is changed on the basis of this
+single bounded run. Harness CPU/RSS, event counts and full unrounded synthetic
+metrics are in [raw results](benchmark-results/cdc-invocation-20261227.json).
+Harness resource usage excludes the separately spawned service and database,
+Kafka and CDC containers; those service-level CPU/memory costs are unmeasured.
+These small samples cannot establish production tails, saturation or resource
+SLOs. Repeat with matched hardware, rate, topology and durability settings
+before comparing against another implementation.
+
+```bash
+RUN_LATENCY=true LATENCY_SAMPLE_COUNT=200 LATENCY_CONCURRENCY=1 \
+LATENCY_BATCH_SIZE=1 LATENCY_PAYLOAD_BYTES=128 LATENCY_STREAM_COUNT=1000 \
+npx vitest run --no-file-parallelism tests/performance/cdc-latency.test.ts
+# Repeat with LATENCY_CONCURRENCY=4.
+```
