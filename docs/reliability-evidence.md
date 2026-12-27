@@ -381,3 +381,51 @@ workspace's dependencies. It creates and removes its own temporary directory;
 never publishes or alters the real manifests. Formal versioning, package
 contents/export review, dependency/security/license review and install tests
 for the complete server/runtime distribution remain separate release work.
+
+## Terminal Kafka callback fence regression
+
+The full GitHub Actions run [52149237227](https://github.com/floinay/event-store/actions/runs/52149237227)
+for `a9854d8484a052d77d2e50c1b4bef52e4ae9f653` failed the `pr-full` job 161256012793. Its `pr-full-results` JSON artifact (17992877965) reported a
+single failed assertion in `kafka-replay-batch.test.ts`: the durable checkpoint
+observed after the simulated post-commit crash was 66, equal to the end of the
+preloaded wave, instead of less than 66. The other three CI jobs passed.
+
+The adapter previously rethrew terminal control errors from an individual
+Kafka callback without latching the consumer lifecycle. A Kafka client may
+dispatch subsequent callbacks after a rejection; a terminal crash or generation
+fence must stop the adapter instance. The callback wrapper now aborts that
+instance's lifecycle and pauses the current partition before rethrowing those
+terminal errors. Every later callback checks the latch before processing.
+Ordinary assignment revocation/rebalance errors retain their independent
+control path and do not latch the consumer.
+
+The strengthened regression records the exact selected committed batch end,
+checks the paused partition and that Kafka's committed group offset remains
+behind the durable checkpoint, then appends eight additional synthetic events
+**after** the terminal failure. This guarantees a pending tail regardless of
+how the broker grouped the preloaded records. It checks that neither the
+checkpoint nor materialized rows advance while the failed adapter exists,
+then restarts and verifies all 72 expected events in order, without the
+aborted transaction or duplicate effects. It retains the earlier failed-batch
+rollback and real read-committed transaction-gap assertions.
+
+Exact code revision `9535e9a6c3fa623cfa63fed8da13e4b2c466a684` on Apple Silicon
+Mac, Node 24.13.1, npm 11.8.0, Docker Desktop 29.7.2, PostgreSQL 18.4 and
+Kafka 4.3.1:
+
+```bash
+npm run build
+npm run lint
+RUN_INTEGRATION=true npx vitest run --no-file-parallelism \
+  tests/integration/kafka-replay-batch.test.ts \
+  tests/integration/consumer-kafka-crash-recovery.test.ts \
+  -t 'falls back after a failed batch|restarts safely after'
+```
+
+**9/9 tests passed**, across two files (11 other cases skipped), duration
+209.23 seconds (208.00 seconds tests). The batch regression and all eight
+simulated crash boundaries passed. The original Docker inventories (15
+containers, six running, 29 volumes, three networks) were exactly preserved;
+the fixture resource reaper removed itself after the test runner exited.
+This is targeted fault-path validation, not a substitute for a new complete
+CI run or a production performance claim.
