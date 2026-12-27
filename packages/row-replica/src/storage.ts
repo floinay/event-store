@@ -50,6 +50,12 @@ export interface BindingRecord extends ReplicaAddress {
   readonly needsSnapshot: boolean;
 }
 
+/** Optional bulk capability, still executed inside the same transaction. A custom
+ * storage implementation may omit it and retain the existing row-at-a-time path. */
+export type ReplicaRowWrite =
+  | { readonly kind: "put"; readonly row: ReplicaRow }
+  | { readonly kind: "delete"; readonly entityId: string };
+
 export interface ReplicaTransaction {
   getPrincipalEpoch(principal: string): Promise<string | undefined>;
   putPrincipalEpoch(principal: string, epoch: string): Promise<void>;
@@ -65,6 +71,18 @@ export interface ReplicaTransaction {
     address: ReplicaAddress,
     slot: string,
     entityId: string,
+  ): Promise<void>;
+  /** Return existence in the same order as entityIds, without loading row state. */
+  hasRows?(
+    address: ReplicaAddress,
+    slot: string,
+    entityIds: readonly string[],
+  ): Promise<boolean[]>;
+  /** Apply distinct final row writes atomically within this transaction. */
+  writeRows?(
+    address: ReplicaAddress,
+    slot: string,
+    writes: readonly ReplicaRowWrite[],
   ): Promise<void>;
   listRows(
     address: ReplicaAddress,
@@ -152,6 +170,19 @@ export class MemoryReplicaStorage implements ReplicaStorage {
         },
         deleteRow: async (address, slot, id) => {
           next.rows.delete(rowKey(address, slot, id));
+        },
+        hasRows: async (address, slot, ids) =>
+          ids.map((id) => next.rows.has(rowKey(address, slot, id))),
+        writeRows: async (address, slot, writes) => {
+          for (const write of writes) {
+            if (write.kind === "delete")
+              next.rows.delete(rowKey(address, slot, write.entityId));
+            else
+              next.rows.set(
+                rowKey(address, slot, write.row.entityId),
+                structuredClone({ ...address, slot, ...write.row }),
+              );
+          }
         },
         listRows: async (address, slot, after, limit) =>
           [...next.rows.values()]

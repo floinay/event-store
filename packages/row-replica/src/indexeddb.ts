@@ -21,6 +21,35 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
       reject(req.error ?? new Error("IndexedDB request failed"));
   });
 }
+// Queue a bounded number of native requests before awaiting their outcomes.
+// This keeps each strict transaction live without creating an unbounded request fanout.
+const BULK_REQUESTS = 64;
+async function bulkRequests<Input, Result>(
+  tx: IDBTransaction,
+  inputs: readonly Input[],
+  create: (input: Input) => IDBRequest<Result>,
+): Promise<Result[]> {
+  const results: Result[] = [];
+  for (let i = 0; i < inputs.length; i += BULK_REQUESTS) {
+    const pending: Promise<Result>[] = [];
+    try {
+      for (const input of inputs.slice(i, i + BULK_REQUESTS))
+        pending.push(request(create(input)));
+    } catch (error) {
+      // A synchronous request creation failure must not leave earlier queued
+      // writes committing independently; abort before awaiting their rejection.
+      try {
+        tx.abort();
+      } catch {
+        /* already inactive */
+      }
+      await Promise.allSettled(pending);
+      throw error;
+    }
+    results.push(...(await Promise.all(pending)));
+  }
+  return results;
+}
 function completion(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
@@ -135,6 +164,29 @@ export class IndexedDbReplicaStorage implements ReplicaStorage {
       deleteRow: async (address, slot, id) => {
         await request(
           rows.delete([address.principal, address.binding, slot, id]),
+        );
+      },
+      hasRows: async (address, slot, ids) =>
+        (
+          await bulkRequests(tx, ids, (id) =>
+            rows.getKey([address.principal, address.binding, slot, id]),
+          )
+        ).map((key) => key !== undefined),
+      writeRows: async (address, slot, writes) => {
+        // put returns a key, delete returns undefined; both can be enqueued together.
+        await bulkRequests(tx, writes, (write) =>
+          write.kind === "delete"
+            ? (rows.delete([
+                address.principal,
+                address.binding,
+                slot,
+                write.entityId,
+              ]) as IDBRequest<unknown>)
+            : (rows.put({
+                ...address,
+                slot,
+                ...write.row,
+              }) as IDBRequest<unknown>),
         );
       },
       listRows: async (address, slot, after, limit) => {

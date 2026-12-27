@@ -6,6 +6,7 @@ import type {
   ReplicaFence,
   ReplicaPosition,
   ReplicaRow,
+  ReplicaRowWrite,
   ReplicaStorage,
   ReplicaTransaction,
   StagedReplica,
@@ -246,6 +247,49 @@ async function applyRows(
   maxRows: number,
 ): Promise<number> {
   let count = active.rowCount;
+  if (tx.hasRows && tx.writeRows) {
+    // Only existence matters for the ordered row-limit check. Fetch it once
+    // per unique ID, simulate every ordered change (including intermediate
+    // row counts), then write only distinct final mutations.
+    const ids = [...new Set(changes.map((change) => change.entityId))];
+    const present = await tx.hasRows(address, active.slot, ids);
+    if (present.length !== ids.length)
+      throw new ReplicaProtocolError(
+        "Storage existence result length mismatch",
+      );
+    const initial = new Map(ids.map((id, i) => [id, present[i]!]));
+    const exists = new Map(initial);
+    const final = new Map<string, ReplicaRowWrite>();
+    for (const change of changes) {
+      const wasPresent = exists.get(change.entityId)!;
+      if (change.kind === "delete") {
+        if (wasPresent) {
+          count--;
+          exists.set(change.entityId, false);
+        }
+        if (initial.get(change.entityId))
+          final.set(change.entityId, {
+            kind: "delete",
+            entityId: change.entityId,
+          });
+        else final.delete(change.entityId);
+      } else {
+        if (!wasPresent && ++count > maxRows)
+          throw new ReplicaLimitError("Replica row limit exceeded");
+        exists.set(change.entityId, true);
+        final.set(change.entityId, {
+          kind: "put",
+          row: {
+            entityId: change.entityId,
+            revision: change.revision,
+            state: change.state,
+          },
+        });
+      }
+    }
+    await tx.writeRows(address, active.slot, [...final.values()]);
+    return count;
+  }
   for (const change of changes) {
     const existing = await tx.getRow(address, active.slot, change.entityId);
     if (change.kind === "delete") {
@@ -482,7 +526,14 @@ export class BindingReplica {
         pages: 1,
         rowCount: page.rows.length,
       };
-      for (const row of page.rows) await tx.putRow(this.address, slot, row);
+      if (tx.writeRows)
+        await tx.writeRows(
+          this.address,
+          slot,
+          page.rows.map((row) => ({ kind: "put", row })),
+        );
+      else
+        for (const row of page.rows) await tx.putRow(this.address, slot, row);
       await tx.putBinding({ ...record, lastSlot: slot, staging });
       return staging;
     });
@@ -525,12 +576,33 @@ export class BindingReplica {
         staged.rowCount + page.rows.length > this.limits.maxRows
       )
         throw new ReplicaLimitError("Snapshot exceeds staging limits");
-      for (const row of page.rows) {
-        if (await tx.getRow(this.address, slot, row.entityId))
+      if (tx.hasRows && tx.writeRows) {
+        const present = await tx.hasRows(
+          this.address,
+          slot,
+          page.rows.map((row) => row.entityId),
+        );
+        if (present.length !== page.rows.length)
+          throw new ReplicaProtocolError(
+            "Storage existence result length mismatch",
+          );
+        if (present.some(Boolean))
           throw new ReplicaProtocolError(
             "Repeated entity across snapshot pages",
           );
-        await tx.putRow(this.address, slot, row);
+        await tx.writeRows(
+          this.address,
+          slot,
+          page.rows.map((row) => ({ kind: "put", row })),
+        );
+      } else {
+        for (const row of page.rows) {
+          if (await tx.getRow(this.address, slot, row.entityId))
+            throw new ReplicaProtocolError(
+              "Repeated entity across snapshot pages",
+            );
+          await tx.putRow(this.address, slot, row);
+        }
       }
       const staging = {
         ...staged,
