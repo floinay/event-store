@@ -253,7 +253,7 @@ suite("fixed-set committed source manifest", () => {
       [identity.name, identity.generationId],
     );
     await pool.query(
-      "CREATE TABLE source_manifest_test.numeric_rows(sequence bigint GENERATED ALWAYS AS IDENTITY,quantity int)",
+      "CREATE SCHEMA IF NOT EXISTS numeric_manifest_test; CREATE TABLE numeric_manifest_test.numeric_rows(sequence bigint GENERATED ALWAYS AS IDENTITY,quantity int)",
     );
     for (let index = 0; index < 24; index++)
       await source.append(input(index, namespace));
@@ -273,7 +273,7 @@ suite("fixed-set committed source manifest", () => {
       onProjectionEvent(descriptor, async (client, event, context) => {
         expect(context.phase).toBe("bootstrap");
         await client.query(
-          "INSERT INTO source_manifest_test.numeric_rows(quantity) VALUES ($1)",
+          "INSERT INTO numeric_manifest_test.numeric_rows(quantity) VALUES ($1)",
           [event.payload.quantity],
         );
       }),
@@ -293,7 +293,7 @@ suite("fixed-set committed source manifest", () => {
     expect(
       (
         await pool.query(
-          "SELECT quantity FROM source_manifest_test.numeric_rows ORDER BY sequence",
+          "SELECT quantity FROM numeric_manifest_test.numeric_rows ORDER BY sequence",
         )
       ).rows,
     ).toEqual(Array.from({ length: 24 }, (_, quantity) => ({ quantity })));
