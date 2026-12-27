@@ -6,6 +6,7 @@ import { spawn, execFileSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { z } from "zod";
 import { uuidv7 } from "@event-store/contracts";
 import {
@@ -172,6 +173,7 @@ suite(
           env: {
             ...process.env,
             DATABASE_URL: stack.databaseUrl,
+            CONNECT_URL: stack.connectUrl,
             PRODUCER_SERVICE: "synthetic-benchmark",
             CDC_WAL_BUDGET_BYTES: String(8 * 1024 ** 3),
             GRPC_LISTEN_ADDRESS: address,
@@ -496,46 +498,68 @@ suite(
         expect(pre.dropped).toBe(0);
         expect(pre.completed).toHaveLength(warmup);
         await awaitVisibility(pre.completed.map((event) => event.eventId));
+        const baseline = assertExactRevision() === allowedRevisions[0];
         for (let repeat = 0; repeat < repeats; repeat++) {
+          const withRebuild = repeat === repeats - 1;
           const generation = { name: first.name, generationId: uuidv7() };
-          await coordinator.createGeneration({
-            projectionName: generation.name,
-            generationId: generation.generationId,
-          });
-          const capture = await captureSourceManifest(
-            pool,
-            generation,
-            namespace,
-            10000,
-          );
-          expect(capture).toBe(BigInt(warmup + repeat * samples));
-          const backfill = new SourceBackfill(
-            pool,
-            new ProjectionTransactionRunner(pool, generation, (event) => event),
-            dispatcher(generation).namespaceHandler(namespace, "bootstrap"),
-            {
-              pageSize: 16,
-              afterBootstrap: async (tx) => {
-                await tx.query(
-                  "INSERT INTO matched_rate_test.ready VALUES ($1)",
-                  [generation.generationId],
-                );
-              },
-            },
-          );
+          if (withRebuild)
+            await coordinator.createGeneration({
+              projectionName: generation.name,
+              generationId: generation.generationId,
+            });
+          const capture = withRebuild
+            ? await captureSourceManifest(pool, generation, namespace, 10000)
+            : null;
+          if (withRebuild)
+            expect(capture).toBe(BigInt(warmup + repeat * samples));
+          const backfill = withRebuild
+            ? new SourceBackfill(
+                pool,
+                new ProjectionTransactionRunner(
+                  pool,
+                  generation,
+                  (event) => event,
+                ),
+                dispatcher(generation).namespaceHandler(namespace, "bootstrap"),
+                {
+                  pageSize: 16,
+                  afterBootstrap: async (tx) => {
+                    await tx.query(
+                      "INSERT INTO matched_rate_test.ready VALUES ($1)",
+                      [generation.generationId],
+                    );
+                  },
+                },
+              )
+            : null;
           const before = await resources();
           const cpuStart = process.cpuUsage();
           const rebuildStarted = performance.now();
           const rebuild = (async () => {
-            const pages = Math.ceil(Number(capture) / 16);
-            for (let page = 0; page < pages; page++) {
-              const progress = await backfill.runPage();
-              expect(progress.ready).toBe(page === pages - 1);
+            if (!backfill || capture === null) return null;
+            try {
+              const pages = Math.ceil(Number(capture) / 16);
+              for (let page = 0; page < pages; page++) {
+                const progress = await backfill.runPage();
+                expect(progress.ready).toBe(page === pages - 1);
+              }
+              return {
+                outcome: "ready",
+                durationMs: performance.now() - rebuildStarted,
+                error: null,
+              };
+            } catch (error) {
+              // Capture immediately so a rejected rebuild cannot become unhandled
+              // while the independently scheduled live workload is still running.
+              return {
+                outcome: "failed",
+                durationMs: performance.now() - rebuildStarted,
+                error: error instanceof Error ? error.message : String(error),
+              };
             }
-            return performance.now() - rebuildStarted;
           })();
           const measured = await offered(samples);
-          const rebuildMs = await rebuild;
+          const rebuildResult = await rebuild;
           await awaitVisibility(
             measured.completed.map((event) => event.eventId),
           );
@@ -545,43 +569,58 @@ suite(
           expect(measured.dropped).toBe(0);
           expect(measured.errors).toEqual([]);
           expect(measured.completed).toHaveLength(samples);
-          // The stale fixed manifest must fail closed while the old live generation continues.
-          await expect(
-            coordinator.activateSourceManifest(
-              {
-                projectionName: generation.name,
-                generationId: generation.generationId,
-              },
-              {
-                namespace,
-                liveClusterEpoch: clusterEpoch,
-                checksums: async () => {
-                  throw new Error("stale proof reached checksums unexpectedly");
+          if (withRebuild) {
+            expect(rebuildResult?.outcome).toBe(baseline ? "failed" : "ready");
+            if (baseline)
+              expect(rebuildResult?.error).toContain(
+                "source manifest ordinal or namespace mismatch",
+              );
+            // Incomplete baseline or stale candidate must fail closed, preserving the old active generation.
+            await expect(
+              coordinator.activateSourceManifest(
+                {
+                  projectionName: generation.name,
+                  generationId: generation.generationId,
                 },
-              },
-            ),
-          ).rejects.toThrow("reconciliation incomplete");
-          expect(
-            (
-              await pool.query(
-                "SELECT generation_id::text FROM projection_runtime.generations WHERE projection_name=$1 AND status='active'",
-                [first.name],
-              )
-            ).rows,
-          ).toEqual([{ generation_id: first.generationId }]);
-          const applied = await pool.query<{ count: number }>(
-            "SELECT count(*)::int AS count FROM matched_rate_test.applied WHERE generation_id=$1",
-            [generation.generationId],
-          );
-          expect(applied.rows[0]?.count).toBe(Number(capture));
-          expect(
-            (
-              await pool.query(
-                "SELECT * FROM matched_rate_test.ready WHERE generation_id=$1",
-                [generation.generationId],
-              )
-            ).rowCount,
-          ).toBe(1);
+                {
+                  namespace,
+                  liveClusterEpoch: clusterEpoch,
+                  checksums: async () => {
+                    throw new Error(
+                      "stale proof reached checksums unexpectedly",
+                    );
+                  },
+                },
+              ),
+            ).rejects.toThrow(
+              baseline
+                ? "namespace manifest not ready"
+                : "reconciliation incomplete",
+            );
+            expect(
+              (
+                await pool.query(
+                  "SELECT generation_id::text FROM projection_runtime.generations WHERE projection_name=$1 AND status='active'",
+                  [first.name],
+                )
+              ).rows,
+            ).toEqual([{ generation_id: first.generationId }]);
+            const applied = await pool.query<{ count: number }>(
+              "SELECT count(*)::int AS count FROM matched_rate_test.applied WHERE generation_id=$1",
+              [generation.generationId],
+            );
+            if (baseline)
+              expect(applied.rows[0]?.count).toBeLessThan(Number(capture));
+            else expect(applied.rows[0]?.count).toBe(Number(capture));
+            expect(
+              (
+                await pool.query(
+                  "SELECT * FROM matched_rate_test.ready WHERE generation_id=$1",
+                  [generation.generationId],
+                )
+              ).rowCount,
+            ).toBe(baseline ? 0 : 1);
+          }
           const wal = await pool.query<{ bytes: string }>(
             "SELECT pg_wal_lsn_diff($1,$2)::text AS bytes",
             [after.wal, before.wal],
@@ -633,11 +672,12 @@ suite(
           );
           results.push({
             repeat,
+            phase: withRebuild ? "live-rebuild-attempt" : "steady-live",
             offered: samples,
             offeredRate: rate,
             offerWallMs: measured.offeredEnd - measured.start,
             offeredActualRate:
-              (samples * 1000) / (measured.offeredEnd - measured.start),
+              ((samples - 1) * 1000) / (measured.offeredEnd - measured.start),
             schedulerLateness: stats(measured.schedulerLateness),
             completed: measured.completed.length,
             dropped: measured.dropped,
@@ -664,25 +704,31 @@ suite(
               (n, event) => n + (receiptCounts.get(event.eventId) ?? 1) - 1,
               0,
             ),
-            fixedManifestCaptured: Number(capture),
-            rebuildMs,
-            staleActivationRefused: true,
+            fixedManifestCaptured: capture === null ? null : Number(capture),
+            rebuild: rebuildResult,
+            activationRefused: withRebuild
+              ? baseline
+                ? "incomplete"
+                : "stale"
+              : null,
             fixtureContainers: cgroups,
-            normalizedPer1000CompletedLiveEvents: {
-              containers: normalizedContainerCounters,
-              serviceCpuMs: perThousand(
-                serviceCpuDeltaMs,
-                measured.completed.length,
-              ),
-              harnessCpuMs: perThousand(
-                (harness.user + harness.system) / 1000,
-                measured.completed.length,
-              ),
-              postgresWalBytes: perThousand(
-                wal.rows[0]?.bytes,
-                measured.completed.length,
-              ),
-            },
+            normalizedPer1000CompletedLiveEvents: withRebuild
+              ? null
+              : {
+                  containers: normalizedContainerCounters,
+                  serviceCpuMs: perThousand(
+                    serviceCpuDeltaMs,
+                    measured.completed.length,
+                  ),
+                  harnessCpuMs: perThousand(
+                    (harness.user + harness.system) / 1000,
+                    measured.completed.length,
+                  ),
+                  postgresWalBytes: perThousand(
+                    wal.rows[0]?.bytes,
+                    measured.completed.length,
+                  ),
+                },
             serviceCpuDeltaMs:
               before.service && after.service
                 ? after.service.cpuMs - before.service.cpuMs
@@ -706,32 +752,33 @@ suite(
           [deliveryIdentity.name],
         );
         expect(failures.rowCount).toBe(0);
-        console.log(
-          JSON.stringify(
-            {
-              benchmark:
-                "matched-rate synthetic public fixture; query visibility polling is bounded observation, not exact commit timestamp",
-              revision: assertExactRevision(),
-              node: process.version,
-              arch: process.arch,
-              parameters: {
-                rate,
-                warmup,
-                repeats,
-                samples,
-                streamCount,
-                maxInflight,
-                projections: 2,
-                mutationsPerProjectionEvent: 20,
-                rebuildPageSize: 16,
-                pollIntervalMs: 25,
-              },
-              results,
+        const json = JSON.stringify(
+          {
+            benchmark:
+              "matched-rate synthetic public fixture; query visibility polling is bounded observation, not exact commit timestamp",
+            revision: assertExactRevision(),
+            node: process.version,
+            arch: process.arch,
+            parameters: {
+              rate,
+              warmup,
+              repeats,
+              samples,
+              streamCount,
+              maxInflight,
+              projections: 2,
+              mutationsPerProjectionEvent: 20,
+              rebuildPageSize: 16,
+              pollIntervalMs: 25,
             },
-            null,
-            2,
-          ),
+            results,
+          },
+          null,
+          2,
         );
+        const path = process.env.BENCHMARK_OUTPUT;
+        if (path) writeFileSync(path, json + "\n", "utf8");
+        console.log(json);
       } finally {
         stopPolling = true;
         await polling;
