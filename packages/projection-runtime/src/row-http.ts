@@ -194,6 +194,24 @@ export function createRowCollectionHandler(
         reply(page ? 200 : 409, page ?? { error: "resync" });
         return;
       }
+      if (req.method === "DELETE" && url.pathname === "/row-snapshots") {
+        const scope = url.searchParams.get("scope"),
+          id = url.searchParams.get("id");
+        if (!key(scope) || !key(id))
+          throw new InputError(400, "invalid_snapshot_request");
+        if (!(await options.authorize(req, scope))) {
+          reply(403, { error: "forbidden" });
+          return;
+        }
+        if (!reader.releaseSnapshot) {
+          reply(405, { error: "release_unsupported" });
+          return;
+        }
+        await reader.releaseSnapshot(scope, id);
+        res.writeHead(204, { "cache-control": "no-store" });
+        res.end();
+        return;
+      }
       if (req.method === "GET" && url.pathname === "/row-snapshots") {
         const scope = url.searchParams.get("scope"),
           id = url.searchParams.get("id"),

@@ -75,9 +75,10 @@ volume, forcing a new snapshot rather than guessing missing changes.
 
 The [migration](../migrations/070_projection_row_journal.sql) defines durable
 head/floor, row state, change log and leased pages. Writes expire leases and
-prune bounded chunks of old revisions. Idle bindings retain old data until a
-subsequent update or snapshot lease cleanup; operators should provide
-periodic cleanup appropriate to their retention policy. This implementation
+prune bounded chunks of old revisions. Idle bindings can be maintained by `pruneProjectionRowJournal` within an
+operator-owned transaction. Clients may release a completed or abandoned
+snapshot lease with `releaseSnapshot` (only after they no longer need its
+pinned journal). The scheduler and retention policy remain application-owned. This implementation
 limits each row to 64 KiB, 100 mutations per call, pages to 50 rows, and snapshot
 leases by configurable row count, total JSON bytes, count and duration. The
 copy intentionally has a bounded write pause for that binding. It is not an
@@ -90,6 +91,8 @@ under a collection namespace. It provides:
 
 - `POST /row-snapshots` with `{scope}` creates a lease and first page.
 - `GET /row-snapshots?scope=...&id=...&after=...` reads the next keyset page.
+- `DELETE /row-snapshots?scope=...&id=...` releases a completed or abandoned
+  lease, subject to the same scope authorization.
 - `POST /row-stream` with `{subscriptions: [{id, scope, cursor}]}` starts one
   SSE stream for a bounded membership. `id` is the caller's correlation ID,
   not credentials or server identity. Duplicate IDs or scopes are rejected.
@@ -127,3 +130,28 @@ reset and reconnect behavior. Exact execution evidence belongs in
 [reliability evidence](reliability-evidence.md). Production cleanup, storage
 index strategy, authentication integration, high-fanout testing, and measured
 snapshot pause remain deployment concerns, not guaranteed benchmarks.
+
+## Typed current-row queries
+
+[`PostgresRowQuery`](../packages/projection-runtime/src/row-query.ts) provides a
+bounded generic query API over current JSONB rows. Declare a field allowlist
+with string, number and boolean types. Predicates, field selection, and sort
+keys are inferred from that declaration. The runtime accepts a restricted
+set of comparison operators, binds all names and values as SQL parameters,
+and orders numeric fields numerically with entity-ID tie-breaking. Missing
+or wrongly typed fields do not satisfy a typed predicate and are omitted
+from that sorted window. Results can project only the requested fields.
+
+An opaque keyset continuation captures binding, generation, head revision and
+query fingerprint. Mutation of that scope invalidates the continuation rather
+than silently returning an inconsistent window; a stable leased snapshot
+is the API for paging through concurrent mutations. Sort keys and page sizes
+are bounded. The caller is responsible for mapping identity to authorized
+scope and for declaring indexes appropriate to its real query workload.
+This generic JSONB query implementation is not an automatic typed business
+table generator, SQL query language or full-text index. It does not expose
+an endpoint without an application-supplied authorization layer.
+
+See [the PostgreSQL query and retention test](../tests/integration/row-query.test.ts)
+for numeric ordering, stable ties, selection, typed filters, wrong-scope
+and mutation-invalidated cursor, lease release and idle maintenance.

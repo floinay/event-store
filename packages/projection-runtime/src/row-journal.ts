@@ -212,7 +212,31 @@ export async function updateProjectionRows(
   await pruneLocked(client, identity, scope, latest, policy);
   return makeCursor(identity.name, scope, identity.generationId, latest);
 }
+/** Scheduled maintenance can expire abandoned snapshot leases and prune another
+ * bounded journal prefix, including during idle periods. Caller supplies a
+ * transaction and authorized generation/scope. */
+export async function pruneProjectionRowJournal(
+  client: PoolClient,
+  identity: ProjectionIdentity,
+  scope: string,
+  policy: RowJournalPolicy = {},
+): Promise<{ revision: string; floor: string }> {
+  journalPolicy(policy);
+  await lockBinding(client, identity, scope);
+  const args = [...bindingArgs(identity, scope)];
+  const head = await client.query<{ revision: string }>(
+    "SELECT revision::text FROM projection_runtime.row_heads WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3",
+    args,
+  );
+  await pruneLocked(client, identity, scope, head.rows[0]!.revision, policy);
+  const result = await client.query<{ revision: string; floor: string }>(
+    "SELECT revision::text,floor::text FROM projection_runtime.row_heads WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3",
+    args,
+  );
+  return result.rows[0]!;
+}
 export interface RowCollectionReader {
+  releaseSnapshot?(scope: string, snapshotId: string): Promise<boolean>;
   readAfter(
     scope: string,
     cursor: string,
@@ -311,6 +335,22 @@ export class PostgresRowCollection implements RowCollectionReader {
       client.release();
     }
     return this.readSnapshotPage(scope, id!, undefined, size);
+  }
+  /** Release a completed or abandoned lease after the client no longer needs
+   * its pinned change prefix. Scope authorization is the caller's contract. */
+  async releaseSnapshot(scope: string, snapshotId: string): Promise<boolean> {
+    assertKey(scope, "scope");
+    if (
+      !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(
+        snapshotId,
+      )
+    )
+      return false;
+    const result = await this.pool.query(
+      "DELETE FROM projection_runtime.row_snapshots WHERE snapshot_id=$1 AND projection_name=$2 AND scope_key=$3",
+      [snapshotId, this.projection, scope],
+    );
+    return result.rowCount === 1;
   }
   async readSnapshotPage(
     scope: string,

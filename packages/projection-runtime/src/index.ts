@@ -817,3 +817,5 @@ export * from "./feed.js";
 export * from "./row-journal.js";
 
 export * from "./row-http.js";
+
+export * from "./row-query.js";

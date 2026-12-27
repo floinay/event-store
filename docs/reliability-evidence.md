@@ -240,3 +240,27 @@ public baseline. The working tree was clean.
   production authorization, transport security, rate limits, generation
   cleanup/rollback and app-specific read model routing remain integration
   responsibilities.
+
+## Incremental row journals and grouped SSE
+
+Exact standalone revision `0b84662f03a795d63a2fc8c500f3953ee6209b03` ran on
+Apple Silicon Mac, Node 24.13.1, npm 11.8.0, Docker Desktop 29.7.2 (Linux/arm64),
+PostgreSQL 18.4. Build passed.
+
+```bash
+npm run build
+RUN_INTEGRATION=true npx vitest run --no-file-parallelism tests/integration/row-journal.test.ts
+```
+
+**2/2 real integration tests passed**, 2.27 seconds total (1.73 seconds tests).
+Verified stable paged snapshots across concurrent updates, empty revision-zero
+snapshot, maximum snapshot row refusal, atomic rollback and unchanged
+checkpoint, contiguous upsert/tombstone journal, duplicate suppression,
+wrong-scope/expired/retired-generation resync and hard retention lease
+invalidation. The actual localhost HTTP grouped stream delivered real database
+changes and independently resumed each subscription after disconnect. All
+existing Docker resources were unchanged: 15 containers (six running), 29
+volumes, three networks, and temporary fixtures cleaned. Cloud full test suite
+at this milestone passed 79 tests with 108 integration/performance cases
+skipped; build, lint, format and schema checks passed. This does not establish
+production fanout, a throughput/latency SLO or an online no-write-pause switch.
