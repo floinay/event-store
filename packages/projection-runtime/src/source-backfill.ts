@@ -132,8 +132,8 @@ export class SourceBackfill {
         event_envelope: unknown;
         envelope_sha256: string;
       }>(
-        `SELECT ordinal::text,event_envelope,envelope_sha256 FROM projection_runtime.source_manifest_events
-         WHERE projection_name=$1 AND generation_id=$2 AND ordinal >= $3 ORDER BY ordinal LIMIT $4`,
+        `SELECT m.ordinal::text,m.event_envelope,m.envelope_sha256 FROM projection_runtime.source_manifest_events m
+         WHERE m.projection_name=$1 AND m.generation_id=$2 AND m.ordinal >= $3 ORDER BY m.ordinal LIMIT $4`,
         [
           this.#identity.name,
           this.#identity.generationId,

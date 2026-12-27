@@ -8,6 +8,9 @@ import {
 } from "@event-store/postgres-store";
 import {
   captureSourceManifest,
+  createTypedProjectionRuntime,
+  defineEventDescriptor,
+  onProjectionEvent,
   SourceBackfill,
   ProjectionTransactionRunner,
   TypedProjectionDispatcher,
@@ -241,5 +244,58 @@ suite("fixed-set committed source manifest", () => {
         )
       ).rows[0]?.status,
     ).toBe("building");
+  }, 30_000);
+  it("pages numeric ordinals beyond nine through the reusable typed runtime", async () => {
+    const identity = { name: "source-numeric-order", generationId: uuidv7() };
+    const namespace = "numeric-order";
+    await pool.query(
+      "INSERT INTO projection_runtime.generations(projection_name,generation_id,status,created_at) VALUES ($1,$2,'building',clock_timestamp())",
+      [identity.name, identity.generationId],
+    );
+    await pool.query(
+      "CREATE TABLE source_manifest_test.numeric_rows(sequence bigint GENERATED ALWAYS AS IDENTITY,quantity int)",
+    );
+    for (let index = 0; index < 24; index++)
+      await source.append(input(index, namespace));
+    expect(await captureSourceManifest(pool, identity, namespace, 24)).toBe(
+      24n,
+    );
+    const descriptor = defineEventDescriptor(
+      {
+        namespace,
+        aggregateType: "Stock",
+        eventName: "inventory.stock.received",
+        schemaVersion: 1,
+      },
+      z.strictObject({ quantity: z.int() }),
+    );
+    const dispatcher = new TypedProjectionDispatcher([
+      onProjectionEvent(descriptor, async (client, event, context) => {
+        expect(context.phase).toBe("bootstrap");
+        await client.query(
+          "INSERT INTO source_manifest_test.numeric_rows(quantity) VALUES ($1)",
+          [event.payload.quantity],
+        );
+      }),
+    ]);
+    const makeRuntime = () =>
+      createTypedProjectionRuntime(
+        pool,
+        identity,
+        dispatcher,
+      ).createSourceBackfill(namespace, { pageSize: 7 });
+    for (const processed of [7n, 14n, 21n, 24n])
+      expect(await makeRuntime().runPage()).toEqual({
+        processed,
+        total: 24n,
+        ready: processed === 24n,
+      });
+    expect(
+      (
+        await pool.query(
+          "SELECT quantity FROM source_manifest_test.numeric_rows ORDER BY sequence",
+        )
+      ).rows,
+    ).toEqual(Array.from({ length: 24 }, (_, quantity) => ({ quantity })));
   }, 30_000);
 });
