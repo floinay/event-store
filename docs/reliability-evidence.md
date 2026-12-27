@@ -264,3 +264,42 @@ volumes, three networks, and temporary fixtures cleaned. Cloud full test suite
 at this milestone passed 79 tests with 108 integration/performance cases
 skipped; build, lint, format and schema checks passed. This does not establish
 production fanout, a throughput/latency SLO or an online no-write-pause switch.
+
+## Integrated versioning, typed query, direct source and Kafka delivery
+
+Exact integrated revision `5a98c095bce05607dcfd69f78a2ea0a07e2c5801` ran on
+Apple Silicon Mac, Node 24.13.1, npm 11.8.0, Docker Desktop 29.7.2 (Linux/arm64),
+PostgreSQL 18.4 and Kafka 4.3.1. Build passed.
+
+```bash
+npm run build
+RUN_INTEGRATION=true npx vitest run --no-file-parallelism \
+  tests/integration/row-query.test.ts \
+  tests/integration/aggregate-versioning.test.ts \
+  tests/integration/source-manifest.test.ts \
+  tests/integration/shared-kafka-dispatch.test.ts \
+  tests/integration/replay-coordinator.test.ts
+```
+
+**7/7 real integration tests across 5 files passed**, 92.29 seconds total
+(89.93 seconds tests). The tests exercised:
+
+- Numeric sort and typed predicate/selection, scope checks, revision-fenced
+  pagination, snapshot lease release and retention maintenance.
+- Explicit aggregate save/publication lifecycle, stale plan conflict, exact
+  append retry and deterministic reconstruction of immutable published history.
+- Fixed source-manifest visibility of committed rows, a lower allocation
+  number committing after capture, resumable checkpoint and transactional
+  once-only readiness hook.
+- Multiple independently durable typed projection targets behind one Kafka
+  consumer, partial failure retry without advancing another target, and
+  transport epoch/membership fences.
+- The previous actual replay connector, all 24 barriers, refusal of incomplete
+  commit evidence and fenced activation.
+
+The original Docker inventories were exactly preserved (15 containers,
+including six running, 29 volumes and three networks). Temporary fixture
+resources were removed. The combined cloud run passed 91 tests with 112
+integration/performance cases skipped, plus build and lint. These are
+functional test fixture results, not production throughput, zero-downtime,
+or global cross-stream commit-order measurements.
