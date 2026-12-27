@@ -1,0 +1,66 @@
+{
+  "benchmark": "same committed synthetic source history, cold-to-warm sequential order; capture excluded from fold throughput",
+  "node": "v24.13.1",
+  "arch": "arm64",
+  "postgres": "PostgreSQL 18.4 (Debian 18.4-1.pgdg12+1) on aarch64-unknown-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit",
+  "streamCount": 32,
+  "recordsPerStream": 32,
+  "measurements": [
+    {
+      "pageSize": 1,
+      "records": 1024,
+      "pages": 1024,
+      "manifestCaptureMs": 9.57,
+      "foldWallMs": 1939.81,
+      "recordsPerSecond": 527.89,
+      "pageP95Ms": 2.11,
+      "driverStatements": 12298,
+      "projectionTransactions": 1025,
+      "harnessCpuMs": 609.67,
+      "digest": "10752ae5b470f62c0b2c70c3e4e6f52af32a0a88bc8534064341ae5b5639736c",
+      "ready": true
+    },
+    {
+      "pageSize": 16,
+      "records": 1024,
+      "pages": 64,
+      "manifestCaptureMs": 10.03,
+      "foldWallMs": 436.7,
+      "recordsPerSecond": 2344.84,
+      "pageP95Ms": 7.25,
+      "driverStatements": 2698,
+      "projectionTransactions": 65,
+      "harnessCpuMs": 121.98,
+      "digest": "10752ae5b470f62c0b2c70c3e4e6f52af32a0a88bc8534064341ae5b5639736c",
+      "ready": true
+    },
+    {
+      "pageSize": 64,
+      "records": 1024,
+      "pages": 16,
+      "manifestCaptureMs": 9.5,
+      "foldWallMs": 336.48,
+      "recordsPerSecond": 3043.31,
+      "pageP95Ms": 22.97,
+      "driverStatements": 2218,
+      "projectionTransactions": 17,
+      "harnessCpuMs": 87.56,
+      "digest": "10752ae5b470f62c0b2c70c3e4e6f52af32a0a88bc8534064341ae5b5639736c",
+      "ready": true
+    },
+    {
+      "pageSize": 128,
+      "records": 1024,
+      "pages": 8,
+      "manifestCaptureMs": 10.95,
+      "foldWallMs": 341.58,
+      "recordsPerSecond": 2997.87,
+      "pageP95Ms": 45.16,
+      "driverStatements": 2138,
+      "projectionTransactions": 9,
+      "harnessCpuMs": 90.3,
+      "digest": "10752ae5b470f62c0b2c70c3e4e6f52af32a0a88bc8534064341ae5b5639736c",
+      "ready": true
+    }
+  ]
+}

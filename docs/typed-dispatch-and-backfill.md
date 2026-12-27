@@ -242,4 +242,50 @@ revision/environment/results separately.
 
 ### Real source backfill page-size comparison (opt-in)
 
-`RUN_SOURCE_BACKFILL_BENCHMARK=true npx vitest run --no-file-parallelism tests/performance/source-backfill-pages.test.ts` uses an isolated PostgreSQL fixture. It appends one fixed 1,024-event source history, then independently captures identical namespaces and folds with page sizes 1, 16, 64 and 128. The benchmark verifies the same event-ID/revision/payload digest and after-bootstrap readiness, reports capture time separately, fold records/s, page p95, actual driver statement and transaction counts, and Node harness CPU. Each page size runs sequentially once (warm-cache/order effects are possible). It measures a synthetic model, not production workload or a live Kafka SLO. No measured claims until it runs.
+`RUN_SOURCE_BACKFILL_BENCHMARK=true npx vitest run --no-file-parallelism tests/performance/source-backfill-pages.test.ts` uses an isolated PostgreSQL fixture. It appends one fixed 1,024-event source history, then independently captures identical namespaces and folds with page sizes 1, 16, 64 and 128. The benchmark verifies the same event-ID/revision/payload digest and after-bootstrap readiness, reports capture time separately, fold records/s, page p95, actual driver statement and transaction counts, and Node harness CPU. Each page size runs sequentially once (warm-cache/order effects are possible). It measures a synthetic model, not production workload or a live Kafka SLO. The measured result below uses the same isolated fixture.
+
+### Measured source backfill and pagination regression, 2026-12-27
+
+The first 1,024-event run at `d574f366e992662549b7f1315557aeaffe19a529`
+failed closed after discovering a numeric ordinal ordering defect: the cast
+`ordinal::text` made an unqualified `ORDER BY ordinal` refer to the text output
+column. [SourceBackfill](../packages/projection-runtime/src/source-backfill.ts)
+now orders by the qualified bigint source column, while still returning text
+for precise JavaScript bigint parsing. The ordinary integration suite adds a
+24-record typed-runtime regression with page size 7, reconstruction between
+pages, exact order and readiness. The integrity check remains unchanged.
+
+The corrected exact source revision `7b89700fe1905c1a300287000c260b7f045d8f58`
+passed all **4/4** tests across source manifest, source activation and the
+source backfill benchmark (66.12 s). The benchmark alone was rerun on
+`8d777512c95837345e8162c7309ef077bd845c94` (the only further change was saving
+raw benchmark output), passing 1/1 in 5.75 s. Node 24.13.1, Apple M3 Max arm64,
+PostgreSQL 18.4 in isolated Docker. The exact digest and readiness matched
+for all four page sizes. [Raw results](benchmark-results/source-backfill-20261227.json).
+
+| Records/page | Fold records/s | Page p95 (ms) | Driver statements | Projection transactions | Node harness CPU (ms) |
+| -----------: | -------------: | ------------: | ----------------: | ----------------------: | --------------------: |
+|            1 |            528 |          2.11 |            12,298 |                   1,025 |                   610 |
+|           16 |          2,345 |          7.25 |             2,698 |                      65 |                   122 |
+|           64 |          3,043 |         22.97 |             2,218 |                      17 |                    88 |
+|          128 |          2,998 |         45.16 |             2,138 |                       9 |                    90 |
+
+64 records/page had the highest measured throughput (5.77x vs 1 record/page),
+while 128 minimized transaction count but increased page latency. Capture was
+9.50–10.95 ms, reported separately. These are one-run, sequential warm-cache
+synthetic profiles; page p95 has different sample counts per size. The
+transaction/statement reduction is real for this fixture; CPU excludes DB and
+other services, and no production default or SLO follows from this run.
+The former implementation could not complete the 1,024-event manifest, so this
+is a fixed-path page-size comparison, not a valid before/after performance ratio
+against the defective revision. The shared Kafka checkpoint and existing
+source manifest tests at `d574f366e992662549b7f1315557aeaffe19a529` passed
+4/4; the initial benchmark failure is explicit above. All original Docker
+containers, active containers, volumes and networks remained unchanged after
+the isolated fixtures automatically cleaned up.
+
+```sh
+RUN_SOURCE_BACKFILL_BENCHMARK=true \
+SOURCE_BACKFILL_BENCHMARK_OUTPUT=/tmp/source-backfill-results.json \
+npx vitest run --no-file-parallelism tests/performance/source-backfill-pages.test.ts
+```
