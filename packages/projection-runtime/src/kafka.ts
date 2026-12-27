@@ -117,9 +117,18 @@ async function withHeartbeats<T>(
 export class KafkaProjectionRunner {
   constructor(
     private readonly config: KafkaProjectionConfig,
-    private readonly transactionRunner: ProjectionTransactionRunner,
+    private readonly transactionRunner: Pick<
+      ProjectionTransactionRunner,
+      "projectionIdentity" | "process" | "processBatch"
+    >,
     private readonly apply: ProjectionHandler,
-    private readonly checkpointStore: ProjectionCheckpointStore,
+    private readonly checkpointStore: Pick<
+      ProjectionCheckpointStore,
+      | "projectionIdentity"
+      | "assertGeneration"
+      | "ensureAtLowWatermark"
+      | "nextOffset"
+    >,
     private readonly failureReporter: ProjectionFailureReporter,
     private readonly dlqTopic = "event-store.projection-dlq.v1",
     private readonly crashBarrier?: ProjectionCrashBarrier,

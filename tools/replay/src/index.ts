@@ -20,6 +20,8 @@ export interface ReplayVerification {
   kafkaLag: () => Promise<bigint>;
   /** The replay projection consumer group that committed every barrier. */
   consumerGroupId: string;
+  /** Optional verified live Kafka cluster identity for epoch-aware consumers. */
+  liveClusterEpoch?: string;
   /** Projection-specific deterministic full-fold and rebuilt-model checksums. */
   checksums: () => Promise<{ expected: string; actual: string }>;
 }
@@ -490,6 +492,22 @@ export class ReplayCoordinator {
       await admin.connect();
       try {
         const topic = "event-store.events.v1";
+        if (verification.liveClusterEpoch !== undefined) {
+          if (
+            verification.liveClusterEpoch.length < 1 ||
+            verification.liveClusterEpoch.length > 256
+          )
+            throw new Error("invalid live Kafka cluster epoch");
+          await client.query(
+            `INSERT INTO projection_runtime.transport_epochs(projection_name,generation_id,topic_name,cluster_epoch) VALUES ($1,$2,$3,$4)`,
+            [
+              identity.projectionName,
+              identity.generationId,
+              topic,
+              verification.liveClusterEpoch,
+            ],
+          );
+        }
         const offsets = await admin.fetchTopicOffsets(topic, {
           isolationLevel: KafkaJS.IsolationLevel.READ_COMMITTED,
         });

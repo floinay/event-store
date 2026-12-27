@@ -819,3 +819,6 @@ export * from "./row-journal.js";
 export * from "./row-http.js";
 
 export * from "./row-query.js";
+export * from "./dispatch.js";
+export * from "./source-backfill.js";
+export * from "./shared-kafka.js";

@@ -308,6 +308,7 @@ suite("replay coordinator", () => {
       await coordinator.activate(identity, {
         kafkaLag: async () => 0n,
         consumerGroupId: replayConsumerGroupId(identity),
+        liveClusterEpoch: "verified-test-epoch",
         checksums: async () => ({
           expected: await fullFoldChecksum(pool),
           actual: await projectionChecksum(pool, identity.generationId),
@@ -329,6 +330,14 @@ suite("replay coordinator", () => {
           )
         ).rows[0]?.status,
       ).toBe("active");
+      expect(
+        (
+          await pool.query(
+            "SELECT cluster_epoch FROM projection_runtime.transport_epochs WHERE projection_name=$1 AND generation_id=$2 AND topic_name='event-store.events.v1'",
+            [identity.projectionName, identity.generationId],
+          )
+        ).rows,
+      ).toEqual([{ cluster_epoch: "verified-test-epoch" }]);
       await replayProjection.disconnect();
       const live = await projectionRunner(
         pool,
