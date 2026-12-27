@@ -176,9 +176,9 @@ removed. No production state or private LMS material was used.
 The Node HTTP contract test (`tests/unit/snapshot-feed-http.test.ts`) uses a
 real listening HTTP server with a test reader. It verifies authentication,
 scope denial, a snapshot response, resync, Last-Event-ID precedence, capacity
-restraint, SSE framing and revocation during an active stream. Together the
-PostgreSQL and HTTP tests establish the reference components separately;
-not an HTTP-to-PostgreSQL process-crash, high-fanout or production load test.
+restraint, SSE framing and revocation during an active stream. Together the PostgreSQL and HTTP tests establish the reference components
+separately. The actual runnable end-to-end demo was validated subsequently;
+see below. Neither scenario is a high-fanout or production load test.
 
 ## Fresh independent checkout acceptance
 
@@ -194,6 +194,35 @@ were restricted in the cloud environment. This clean-checkout run therefore
 validates standalone workspace build, unit behaviour and the Docker-free
 example, not real Kafka/CDC functionality; the separately recorded Mac
 integration runs provide the relevant runtime evidence.
+
+## Runnable inventory SSE demo: real executable, HTTP and PostgreSQL
+
+Exact revision `05b8d923b5f4a6ddf3b9a0263c953eb3094964ed`: Apple Silicon Mac,
+Node 24.13.1, npm 11.8.0, Docker Desktop 29.7.2 (Linux/arm64), PostgreSQL
+18.4-bookworm. Build passed.
+
+```bash
+npm run build
+RUN_INTEGRATION=true npx vitest run --no-file-parallelism tests/integration/inventory-feed-demo.test.ts
+```
+
+**1/1 test passed**, 3.60 seconds total (3.09 seconds test). The fixture cloned
+its ephemeral migrated database; the test launched the actual built
+`examples/inventory/dist/feed-demo.js` child process and used the actual
+loopback HTTP API. It read the initial database-backed snapshot, streamed the
+second event, disconnected before the third, reconnected using Last-Event-ID
+(which took precedence over an older query cursor), recovered the missed
+third event, then received the fourth. The final quantities were 10/4/6 and
+5/2/3; the final HTTP snapshot matched the streamed state and cursor exactly,
+and the child exited with status 0. The existing Docker resources were
+unchanged (15 containers, six running, 29 volumes, three networks) and
+temporary resources removed. This is a real local demo smoke, not a production
+process-crash, concurrent client load or latency test.
+
+The independent cloud checkout also fast-forwarded to this exact revision,
+passed full `npm test` (78 passing, 106 integration/performance cases skipped;
+20 passing files, 25 skipped) and `git diff --check` against the original
+public baseline. The working tree was clean.
 
 ## Release boundaries and recommended follow-up
 

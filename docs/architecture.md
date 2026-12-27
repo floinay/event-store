@@ -417,3 +417,6 @@ maintain an unbounded client queue. A client closes its EventSource upon
 uses full snapshots and periodic polling, not a production high-fanout broker.
 The [inventory SSE demo](../examples/inventory/README.md) uses the actual
 projection runner with synthetic events and a disposable local database.
+The real [executable smoke test](../tests/integration/inventory-feed-demo.test.ts)
+validated snapshot, stream and reconnect through the built demo process,
+with its exact revision recorded in [reliability evidence](reliability-evidence.md).
