@@ -47,6 +47,61 @@ export class EventStoreStack {
   #walBudgetBytes = 8n * 1024n ** 3n;
   #slotWalKeepBytes = 8n * 1024n ** 3n;
 
+  /** Benchmark-only snapshots of these fixture containers, not host-wide stats.
+   * cgroup v2 counters are optional on different Docker runtimes. */
+  async benchmarkCgroupCounters(): Promise<
+    Record<
+      string,
+      {
+        cpuUsec: string | null;
+        memoryBytes: string | null;
+        readBytes: string | null;
+        writeBytes: string | null;
+      }
+    >
+  > {
+    const results: Record<
+      string,
+      {
+        cpuUsec: string | null;
+        memoryBytes: string | null;
+        readBytes: string | null;
+        writeBytes: string | null;
+      }
+    > = {};
+    for (const [name, container] of [
+      ["postgres", this.#postgres],
+      ["kafka", this.#kafka],
+      ["connect", this.#connect],
+    ] as const) {
+      if (container === undefined) continue;
+      const result = await container
+        .exec([
+          "sh",
+          "-c",
+          "echo CPU; cat /sys/fs/cgroup/cpu.stat 2>/dev/null; echo MEM; cat /sys/fs/cgroup/memory.current 2>/dev/null; echo IO; cat /sys/fs/cgroup/io.stat 2>/dev/null; true",
+        ])
+        .catch(() => undefined);
+      const output = result?.stdout ?? "";
+      const cpu = output.match(/^usage_usec (\d+)$/m)?.[1] ?? null;
+      const memory = output.match(/^MEM\n(\d+)$/m)?.[1] ?? null;
+      const io = output.split("\nIO\n")[1] ?? "";
+      const sum = (pattern: RegExp): string | null => {
+        const matches = [...io.matchAll(pattern)];
+        return matches.length === 0
+          ? null
+          : matches.reduce((n, m) => n + BigInt(m[1]!), 0n).toString();
+      };
+      results[name] = {
+        cpuUsec: cpu,
+        memoryBytes: memory,
+        readBytes: sum(/(?:^|\s)rbytes=(\d+)/gm),
+        writeBytes: sum(/(?:^|\s)wbytes=(\d+)/gm),
+      };
+    }
+    return results;
+  }
+
   async createPitrBaseBackup(): Promise<{
     basePath: string;
     archivePath: string;
