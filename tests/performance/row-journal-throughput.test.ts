@@ -188,7 +188,11 @@ suite("bounded synthetic incremental projection mutation benchmark", () => {
               identity,
               scope,
               async () => mutations(index, profile),
-              policy,
+              {
+                ...policy,
+                mutationStrategy:
+                  variant === "candidate" ? "batched" : "per-row",
+              },
             );
           },
           { requireActiveGeneration: true },

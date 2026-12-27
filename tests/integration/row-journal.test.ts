@@ -17,6 +17,7 @@ import {
   type ConsumedRecord,
   type ProjectionIdentity,
   type RowMutation,
+  type RowJournalPolicy,
 } from "@event-store/projection-runtime";
 import { EventStoreStack } from "../fixtures/event-store-stack.js";
 import type { Pool } from "pg";
@@ -402,67 +403,95 @@ suite("transactional incremental row journal", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }, 30_000);
-  it("bulk writes mixed disjoint mutations in logical order and distinguishes JSON null from tombstones", async () => {
-    const identity = { name: "mixed-bulk-journal", generationId: uuidv7() };
-    await pool.query(
-      "INSERT INTO projection_runtime.generations(projection_name,generation_id,status,created_at) VALUES ($1,$2,'active',clock_timestamp())",
-      [identity.name, identity.generationId],
-    );
-    const cp = new ProjectionCheckpointStore(pool, identity);
-    await cp.ensureAtLowWatermark("synthetic-row-events", 0, 0n);
-    const runner = new ProjectionTransactionRunner(pool, identity, (e) => e);
-    const collection = new PostgresRowCollection(pool, identity.name);
-    const consume = async (offset: bigint, changes: RowMutation[]) =>
-      runner.process(record(0, offset), async (client) => {
-        await updateProjectionRows(
-          client,
-          identity,
-          "warehouse",
-          async () => changes,
-        );
+  it.each(["default", "batched"] as const)(
+    "%s writes mixed disjoint mutations in logical order and distinguishes JSON null from tombstones",
+    async (strategy) => {
+      const policy: RowJournalPolicy =
+        strategy === "batched" ? { mutationStrategy: "batched" } : {};
+      const identity = {
+        name: `mixed-${strategy}-journal`,
+        generationId: uuidv7(),
+      };
+      await pool.query(
+        "INSERT INTO projection_runtime.generations(projection_name,generation_id,status,created_at) VALUES ($1,$2,'active',clock_timestamp())",
+        [identity.name, identity.generationId],
+      );
+      const cp = new ProjectionCheckpointStore(pool, identity);
+      await cp.ensureAtLowWatermark("synthetic-row-events", 0, 0n);
+      const runner = new ProjectionTransactionRunner(pool, identity, (e) => e);
+      const collection = new PostgresRowCollection(pool, identity.name);
+      const consume = async (
+        offset: bigint,
+        changes: RowMutation[],
+        fail = false,
+      ) =>
+        runner.process(record(0, offset), async (client) => {
+          await updateProjectionRows(
+            client,
+            identity,
+            "warehouse",
+            async () => changes,
+            policy,
+          );
+          if (fail) throw new Error("rollback strategy writes");
+        });
+      await consume(0n, []);
+      const initial = await collection.createSnapshot("warehouse");
+      expect(initial).toMatchObject({ revision: "0", rows: [] });
+      await consume(1n, [
+        up("z", 1),
+        { entityId: "a", kind: "upsert", state: null },
+        del("missing"),
+      ]);
+      await consume(2n, [
+        del("z"),
+        { entityId: "nullable", kind: "upsert", state: null },
+        up("a", 2),
+      ]);
+      expect(
+        (await collection.createSnapshot("warehouse"))?.rows,
+      ).toMatchObject([
+        { entityId: "a", revision: "6", state: { quantity: 2 } },
+        { entityId: "nullable", revision: "5", state: null },
+      ]);
+      const changes = await collection.readAfter(
+        "warehouse",
+        initial!.cursor,
+        10,
+      );
+      expect(changes).toMatchObject({
+        type: "changes",
+        changes: [
+          { entityId: "z", kind: "upsert", revision: "1" },
+          { entityId: "a", kind: "upsert", state: null, revision: "2" },
+          { entityId: "missing", kind: "delete", revision: "3" },
+          { entityId: "z", kind: "delete", revision: "4" },
+          { entityId: "nullable", kind: "upsert", state: null, revision: "5" },
+          {
+            entityId: "a",
+            kind: "upsert",
+            revision: "6",
+            state: { quantity: 2 },
+          },
+        ],
       });
-    await consume(0n, []);
-    const initial = await collection.createSnapshot("warehouse");
-    expect(initial).toMatchObject({ revision: "0", rows: [] });
-    await consume(1n, [
-      up("z", 1),
-      { entityId: "a", kind: "upsert", state: null },
-      del("missing"),
-    ]);
-    await consume(2n, [
-      del("z"),
-      { entityId: "nullable", kind: "upsert", state: null },
-      up("a", 2),
-    ]);
-    expect((await collection.createSnapshot("warehouse"))?.rows).toMatchObject([
-      { entityId: "a", revision: "6", state: { quantity: 2 } },
-      { entityId: "nullable", revision: "5", state: null },
-    ]);
-    const changes = await collection.readAfter(
-      "warehouse",
-      initial!.cursor,
-      10,
-    );
-    expect(changes).toMatchObject({
-      type: "changes",
-      changes: [
-        { entityId: "z", kind: "upsert", revision: "1" },
-        { entityId: "a", kind: "upsert", state: null, revision: "2" },
-        { entityId: "missing", kind: "delete", revision: "3" },
-        { entityId: "z", kind: "delete", revision: "4" },
-        { entityId: "nullable", kind: "upsert", state: null, revision: "5" },
-        {
-          entityId: "a",
-          kind: "upsert",
-          revision: "6",
-          state: { quantity: 2 },
-        },
-      ],
-    });
-    await expect(consume(3n, [up("same", 1), del("same")])).rejects.toThrow(
-      "duplicate entity",
-    );
-    expect(await cp.nextOffset("synthetic-row-events", 0)).toBe(3n);
-    expect((await collection.createSnapshot("warehouse"))?.revision).toBe("6");
-  }, 30_000);
+      await expect(consume(3n, [up("same", 1), del("same")])).rejects.toThrow(
+        "duplicate entity",
+      );
+      await expect(
+        consume(3n, [up("a", 9), del("nullable")], true),
+      ).rejects.toThrow("rollback strategy writes");
+      expect(await cp.nextOffset("synthetic-row-events", 0)).toBe(3n);
+      expect((await collection.createSnapshot("warehouse"))?.revision).toBe(
+        "6",
+      );
+      expect(
+        (await collection.createSnapshot("warehouse"))?.rows,
+      ).toMatchObject([
+        { entityId: "a", revision: "6", state: { quantity: 2 } },
+        { entityId: "nullable", revision: "5", state: null },
+      ]);
+    },
+    30_000,
+  );
 });

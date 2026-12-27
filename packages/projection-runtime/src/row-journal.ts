@@ -32,6 +32,8 @@ export interface RowSnapshotOptions {
 export interface RowJournalPolicy {
   retainedChanges?: number;
   hardLimit?: number;
+  /** Preserve per-row SQL by default; opt in to batched SQL after workload acceptance. */
+  mutationStrategy?: "per-row" | "batched";
 }
 const rowBytes = 64 * 1024;
 const maxPage = 50;
@@ -170,6 +172,9 @@ export async function updateProjectionRows(
   policy: RowJournalPolicy = {},
 ): Promise<string> {
   journalPolicy(policy);
+  const strategy = policy.mutationStrategy ?? "per-row";
+  if (strategy !== "per-row" && strategy !== "batched")
+    throw new TypeError("mutationStrategy must be per-row or batched");
   await lockBinding(client, identity, scope);
   const mutations = await mutate(client);
   if (mutations.length > maxMutations)
@@ -195,7 +200,29 @@ export async function updateProjectionRows(
     checked.length === 0 ? binding : [...binding, checked.length],
   );
   const latest = rows[0]!.revision;
-  if (checked.length === 1) {
+  if (strategy === "per-row") {
+    // Preserve the prior default SQL path. Batched SQL reduces client round
+    // trips but can cost more database CPU on some workload shapes.
+    const start = BigInt(latest) - BigInt(checked.length);
+    for (const [index, mutation] of checked.entries()) {
+      const revision = (start + BigInt(index) + 1n).toString();
+      const args = [...binding, mutation.entityId];
+      if (mutation.kind === "upsert")
+        await client.query(
+          `INSERT INTO projection_runtime.row_values(projection_name,generation_id,scope_key,entity_id,revision,state) VALUES ($1,$2,$3,$4,$5,$6::jsonb) ON CONFLICT(projection_name,generation_id,scope_key,entity_id) DO UPDATE SET revision=EXCLUDED.revision,state=EXCLUDED.state`,
+          [...args, revision, mutation.json],
+        );
+      else
+        await client.query(
+          "DELETE FROM projection_runtime.row_values WHERE projection_name=$1 AND generation_id=$2 AND scope_key=$3 AND entity_id=$4",
+          args,
+        );
+      await client.query(
+        `INSERT INTO projection_runtime.row_journal(projection_name,generation_id,scope_key,entity_id,revision,kind,state) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+        [...args, revision, mutation.kind, mutation.json],
+      );
+    }
+  } else if (checked.length === 1) {
     const mutation = checked[0]!;
     // Fast path for the common single-row projection: keep one SQL round
     // trip without serializing/parsing a JSON mutation array.
