@@ -157,3 +157,26 @@ an endpoint without an application-supplied authorization layer.
 See [the PostgreSQL query and retention test](../tests/integration/row-query.test.ts)
 for numeric ordering, stable ties, selection, typed filters, wrong-scope
 and mutation-invalidated cursor, lease release and idle maintenance.
+
+## Mutation batch cost
+
+The [row-journal implementation](../packages/projection-runtime/src/row-journal.ts)
+uses one data-modifying CTE for the row values and journal insert, rather than
+round-tripping for each mutation. Unique entity IDs make the upserts/deletes
+disjoint under the binding lock; ordinal position determines journal order.
+Single-row mutations bypass the JSON array decoding path. Empty mutations
+preserve the current head without a write, and retention only updates the floor
+when it actually removes a prefix. These are implementation optimizations;
+the public mutation API and transaction semantics remain unchanged.
+
+```mermaid
+flowchart LR
+  H[Transaction and binding fence] --> V[Validated distinct row mutations]
+  V -->|single| S[Single-row SQL CTE]
+  V -->|multiple| B[Set-based SQL CTE with ordinality]
+  S --> R[Row state and journal]
+  B --> R
+  R --> C[Durable checkpoint and commit]
+```
+
+See [measured same-fixture synthetic throughput and statement counts](benchmarks.md#measured-incremental-row-journal-transactions).

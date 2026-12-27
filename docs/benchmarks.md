@@ -93,3 +93,71 @@ establish extreme-tail percentiles; increase sample size before publishing p99.9
 A passing CI threshold on shared hardware is a regression signal, not a product
 SLO. Dedicated-environment release thresholds are different and should be
 validated on the intended workload and hardware before making any claim.
+
+## Measured: incremental row-journal transactions
+
+This experiment compares two **public Event Store revisions**, not an external
+application baseline. The [opt-in benchmark](../tests/performance/row-journal-throughput.test.ts)
+uses the actual `ProjectionTransactionRunner` and row journal in an isolated
+PostgreSQL fixture. It alternates baseline and candidate over three repeated
+runs at each profile: 1, 20 and 100 disjoint row mutations per consumed event,
+40 measured events after five warm-ups per run. It uses the same deterministic
+mixed upsert/update/delete workload and 128-byte state padding. Row state and
+full journal hashes match exactly in every pair. No source mutation is
+performed outside the projection transaction.
+
+Baseline `c83ac010aac4b1a4961fb42fa566b3ec5eb6dd75`, candidate row mutation
+code `103f92e7702c7073d13e21d8d39630464cfc7407`. Both compiled implementations
+run in the same test process and share the same isolated PostgreSQL instance;
+each run uses an independent generation and binding. Apple M3 Max arm64,
+Docker Desktop 29.7.2 (10 logical CPUs, about 20.7 GB assigned memory),
+PostgreSQL 18.4, Node 24.13.1/npm 11.8.0. No production data is used.
+
+| Mutations/event | Throughput, mutations/s baseline → candidate | Median p95 per event, ms | Median p99 per event, ms | Row-journal SQL statements / 40 events | Harness CPU, ms |
+| --------------: | -------------------------------------------: | -----------------------: | -----------------------: | -------------------------------------: | --------------: |
+|               1 |                            447 → 481 (1.07×) |              2.44 → 2.24 |              3.06 → 2.31 |                              360 → 320 |     27.9 → 19.9 |
+|              20 |                        2,546 → 5,681 (2.23×) |              8.50 → 4.28 |              9.36 → 4.63 |                            1,880 → 320 |     75.7 → 23.7 |
+|             100 |                        2,477 → 7,214 (2.91×) |            45.15 → 17.98 |            49.40 → 21.84 |                            8,280 → 320 |    201.1 → 80.5 |
+
+Numbers are medians of the three run-level measurements (p99 of only 40
+samples per repeat is a coarse tail, **not** an SLO). The real regression and
+benchmark suites passed **5/5** across three files, including mixed mutations,
+empty state, JSON null versus tombstones, rollback, grouped SSE and typed
+query/lease behavior. The full per-run results and identical fold digests are
+in [raw synthetic data](benchmark-results/row-journal-20261227.json).
+
+The improvement comes from one parameterized SQL statement for disjoint row
+upserts/deletes and ordered journal entries per mutation batch. The
+single-row path avoids a JSON-array conversion; empty batches avoid rewriting
+the head revision; retention avoids rewriting the floor when no rows are
+pruned. The scope/generation lock, unique entity validation, per-row logical
+revision and transaction/inbox/checkpoint boundaries are unchanged.
+
+The SQL statement count is specifically the row-journal handler's client
+calls, excluding the outer projection runner's own transaction/checkpoint
+queries. The actual row values and journal rows written are unchanged. Median
+PostgreSQL WAL insert bytes for the measured phases were 90,152→72,856 (1 row),
+785,920→718,496 (20), and 4,002,520→4,061,464 (100): the largest batch did not
+reduce WAL bytes in this run. These WAL deltas include the fixture's outer
+projection transactions and incidental DB activity, not a per-table storage
+measurement. The CPU/RSS snapshots in the raw data are the benchmark Node
+process only; they do not measure PostgreSQL, Kafka or total host CPU/memory.
+Do not infer a production resource saving percentage from them.
+
+Reproduce against any separately built public baseline commit; the benchmark
+loads its self-contained compiled row-journal module. Use an isolated
+development fixture only:
+
+```bash
+# In a separate baseline checkout: npm ci && npm run build
+cp /path/to/baseline/packages/projection-runtime/dist/row-journal.js /tmp/row-journal-baseline.mjs
+# In the candidate checkout: npm ci && npm run build
+RUN_ROW_BENCHMARK=true \
+ROW_BENCHMARK_BASELINE_MODULE=/tmp/row-journal-baseline.mjs \
+npx vitest run --no-file-parallelism tests/performance/row-journal-throughput.test.ts
+```
+
+The copied module can emit a harmless missing-source-map warning; its
+execution and the benchmark remain valid. Sample profiles are bounded; use
+repeated fixture runs representative of an intended deployment before setting
+performance acceptance thresholds.
