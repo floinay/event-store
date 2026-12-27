@@ -198,8 +198,8 @@ export class PostgresRowQuery<S extends RowFieldSchema> {
       sort_value: string | null;
       state: unknown;
     }>(
-      `SELECT h.generation_id::text,h.revision::text AS head,q.entity_id,q.revision::text,q.sort_value,q.state FROM projection_runtime.row_heads h JOIN projection_runtime.generations g USING(projection_name,generation_id)
-  LEFT JOIN LATERAL (SELECT v.entity_id,v.revision,(${orderValue})::text AS sort_value,${selection} AS state,row_number() OVER(ORDER BY ${orderValue} ${order},v.entity_id ${order}) AS ordinal FROM projection_runtime.row_values v WHERE v.projection_name=h.projection_name AND v.generation_id=h.generation_id AND v.scope_key=h.scope_key ${predicates.length ? `AND ${predicates.join(" AND ")}` : ""} ORDER BY ordinal LIMIT ${max}::int) q ON true WHERE h.projection_name=$1 AND h.scope_key=$2 AND g.status='active' ORDER BY q.ordinal`,
+      `SELECT h.generation_id::text,h.revision::text AS head,q.entity_id,q.revision::text,q.order_value::text AS sort_value,q.state FROM projection_runtime.row_heads h JOIN projection_runtime.generations g USING(projection_name,generation_id)
+  LEFT JOIN LATERAL (SELECT v.entity_id,v.revision,${orderValue} AS order_value,${selection} AS state FROM projection_runtime.row_values v WHERE v.projection_name=h.projection_name AND v.generation_id=h.generation_id AND v.scope_key=h.scope_key ${predicates.length ? `AND ${predicates.join(" AND ")}` : ""} ORDER BY order_value ${order},v.entity_id ${order} LIMIT ${max}::int) q ON true WHERE h.projection_name=$1 AND h.scope_key=$2 AND g.status='active' ORDER BY q.order_value ${order},q.entity_id ${order}`,
       args,
     );
     const head = rows[0];
