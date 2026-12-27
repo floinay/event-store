@@ -516,6 +516,9 @@ suite("transactional incremental row journal", () => {
       expect(mutationStatements).toBe(strategy === "batched" ? 1 : 2);
       await consume(4n, [del("single")]);
       expect(mutationStatements).toBe(strategy === "batched" ? 2 : 4);
+      expect(
+        await collection.releaseSnapshot("warehouse", initial!.snapshotId),
+      ).toBe(true);
       expect((await collection.createSnapshot("warehouse"))?.revision).toBe(
         "8",
       );
