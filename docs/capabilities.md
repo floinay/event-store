@@ -88,3 +88,14 @@ nine-event aggregate stream. The original Docker resource IDs remained intact.
 npm run build
 RUN_INTEGRATION=true npx vitest run --no-file-parallelism tests/integration/versioned-caller-contract.test.ts
 ```
+
+The same exercise also exposed a compile-time issue with passthrough event
+envelopes: a string index signature erased the types of known metadata in the
+route type. The type-only correction at `fda3bdb` preserves schema-declared
+metadata (e.g. `eventId` and `aggregateId` are `string`) along with the literal
+identity, narrowed payload and unknown extension fields. The built
+[typed consumer example](../examples/inventory/src/typed-routing.ts) enforces
+those assignments; strict workspace build and typed dispatch tests (6/6)
+passed. The standalone test fixture itself is not included in the workspace
+TypeScript project and has existing third-party test-container declaration
+diagnostics; no claim is made that every test fixture passes standalone `tsc`.
