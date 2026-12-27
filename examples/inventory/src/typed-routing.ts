@@ -54,9 +54,11 @@ export function inventoryProjection(pool: Pool, identity: ProjectionIdentity) {
           event.eventName === "inventory.stock.reserved"
             ? -BigInt(amount)
             : BigInt(amount);
+        const eventId: string = event.eventId;
+        const itemId: string = event.aggregateId;
         await client.query(
           "INSERT INTO inventory_deltas(event_id,item_id,delta,phase) VALUES ($1,$2,$3,$4)",
-          [event.eventId, event.aggregateId, delta.toString(), phase],
+          [eventId, itemId, delta.toString(), phase],
         );
       },
     ),

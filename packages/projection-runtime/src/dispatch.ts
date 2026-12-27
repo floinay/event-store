@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 import { z } from "zod";
-import type { StoredEvent } from "@event-store/contracts";
+import type { StoredEvent, StoredEventSchema } from "@event-store/contracts";
 import type { ProjectionHandler } from "./index.js";
 
 export type ProjectionPhase = "bootstrap" | "live";
@@ -12,11 +12,14 @@ export interface EventRouteIdentity {
   readonly schemaVersion: number;
 }
 
+// StoredEvent is deliberately passthrough: its string index signature makes
+// Omit<StoredEvent, ...> erase known metadata types. Pick schema-declared keys
+// first; preserve unknown extension fields while retaining typed core fields.
 export type RoutedEvent<I extends EventRouteIdentity, Payload> = Omit<
-  StoredEvent,
+  Pick<StoredEvent, keyof typeof StoredEventSchema.shape>,
   keyof I | "payload"
 > &
-  I & { readonly payload: Payload };
+  I & { readonly payload: Payload } & Readonly<Record<string, unknown>>;
 
 export interface RouteContext {
   readonly phase: ProjectionPhase;
