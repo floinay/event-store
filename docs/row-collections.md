@@ -196,3 +196,29 @@ flowchart LR
 ```
 
 See [measured same-fixture synthetic throughput and statement counts](benchmarks.md#measured-incremental-row-journal-transactions).
+
+### Default and opt-in strategy validation
+
+The runtime revision `33ab7e5` restores the previous per-row SQL mutation
+path as the default and leaves batch SQL explicitly selectable. No public
+method signatures, row schema, revision/cursor semantics, lock or transaction
+boundaries are removed. Both strategies share validation, generation/scope
+fencing, no-op head handling and retention.
+
+Real PostgreSQL validation at `aa374cb` passed **5/5** tests across row
+journal and typed row query suites (4.01 s). The parameterized journal test
+asserts the actual default path uses six row write statements for three mixed
+mutations while opt-in uses one; single upsert/delete use two statements by
+default and one in batched mode. Both preserve logical order, JSON-null vs
+SQL tombstones, duplicate refusal, transaction rollback and exact checkpoint,
+row state and revisions. The representative versioned caller regression and
+row query also passed at the same runtime revision during the earlier
+combined test invocation; the two journal assertions in that invocation
+exceeded the test's snapshot lease quota, corrected by explicitly releasing
+the consumed test lease before the final snapshot. This does not change
+runtime quota rules. Exact original Docker resource sets remained intact.
+
+These are correctness and path-selection tests, not a repeat of the earlier
+matched-rate load benchmark with the final default. The historical measured
+batched strategy remains available without forcing the observed CPU tradeoff
+on default callers.
