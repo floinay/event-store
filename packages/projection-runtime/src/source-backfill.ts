@@ -22,6 +22,8 @@ export interface SourceManifestProgress {
 }
 
 export interface SourceBackfillOptions {
+  /** Optional explicit expected source namespace; refuse a mismatched manifest. */
+  readonly expectedNamespace?: string;
   readonly pageSize?: number;
   readonly transactionTimeoutMs?: number;
   /** Runs once as a DB transaction after every manifest row is durable. */
@@ -95,6 +97,13 @@ export class SourceBackfill {
     if (!rows[0])
       throw new ProjectionIntegrityError(
         "capture source manifest before starting backfill",
+      );
+    if (
+      this.options.expectedNamespace !== undefined &&
+      rows[0].namespace !== this.options.expectedNamespace
+    )
+      throw new ProjectionIntegrityError(
+        "source manifest namespace differs from expected projection namespace",
       );
     return rows[0];
   }

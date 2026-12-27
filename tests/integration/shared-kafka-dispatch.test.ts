@@ -316,4 +316,26 @@ suite("shared Kafka delivery adapter", () => {
       await admin.disconnect().catch(() => undefined);
     }
   }, 150_000);
+  it("reads an exact PostgreSQL shared minimum, preserving missing members and bigint offsets", async () => {
+    const ids = ["minimum-a", "minimum-b", "minimum-c"].map((name) => ({
+      name,
+      generationId: uuidv7(),
+    }));
+    const topic = "synthetic-minimum-only";
+    for (const id of ids)
+      await pool.query(
+        "INSERT INTO projection_runtime.generations(projection_name,generation_id,status,created_at) VALUES ($1,$2,'active',clock_timestamp())",
+        [id.name, id.generationId],
+      );
+    const stores = ids.map((id) => new ProjectionCheckpointStore(pool, id));
+    await stores[0]!.ensureAtLowWatermark(topic, 0, 9007199254740995n);
+    await stores[1]!.ensureAtLowWatermark(topic, 0, 9007199254740993n);
+    expect(
+      await ProjectionCheckpointStore.minimumNextOffset(stores, topic, 0),
+    ).toBeUndefined();
+    await stores[2]!.ensureAtLowWatermark(topic, 0, 9007199254740994n);
+    expect(
+      await ProjectionCheckpointStore.minimumNextOffset(stores, topic, 0),
+    ).toBe(9007199254740993n);
+  });
 });

@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import type { PoolClient } from "pg";
+import type { Pool, PoolClient } from "pg";
 import { inventoryFixture } from "../../examples/inventory/src/fixture.js";
 import {
   defineEventRoute,
+  defineEventDescriptor,
+  onProjectionEvent,
+  onProjectionEvents,
+  createTypedProjectionRuntime,
   TypedProjectionDispatcher,
   UnsupportedProjectionEventVersion,
   type ProjectionPhase,
@@ -130,5 +134,76 @@ describe("typed exact-identity projection routes", () => {
     expect(() => mixed.namespaceHandler(identity.namespace)).toThrow(
       "single matching",
     );
+  });
+  it("reuses one descriptor for independent projections and gives a union handler exact parsed versions", async () => {
+    const first = defineEventDescriptor(identity, payload);
+    const second = defineEventDescriptor(
+      { ...identity, schemaVersion: 2 },
+      z.strictObject({ quantity: z.string() }),
+    );
+    const seen: string[] = [];
+    const another = vi.fn();
+    const combined = new TypedProjectionDispatcher([
+      onProjectionEvents([first, second], (_client, event) => {
+        seen.push(
+          event.schemaVersion === 1
+            ? event.payload.units
+            : event.payload.quantity,
+        );
+      }),
+    ]);
+    const independent = new TypedProjectionDispatcher([
+      onProjectionEvent(first, another),
+    ]);
+    await combined.handler()(client, inventoryFixture()[0]!, signal);
+    await combined.handler()(client, inventoryFixture()[1]!, signal);
+    await independent.handler()(client, inventoryFixture()[0]!, signal);
+    expect(seen).toEqual(["10", "5"]);
+    expect(another).toHaveBeenCalledOnce();
+    await expect(
+      combined.handler()(
+        client,
+        { ...inventoryFixture()[1]!, schemaVersion: 3 },
+        signal,
+      ),
+    ).rejects.toBeInstanceOf(UnsupportedProjectionEventVersion);
+    await expect(
+      combined.handler()(
+        client,
+        { ...inventoryFixture()[1]!, payload: { units: "10" } },
+        signal,
+      ),
+    ).rejects.toThrow();
+    expect(
+      () =>
+        new TypedProjectionDispatcher([
+          onProjectionEvents([first, second], () => undefined),
+          onProjectionEvent(first, () => undefined),
+        ]),
+    ).toThrow("duplicate");
+  });
+  it("binds typed live and bootstrap handlers to the same generation and rejects wrong manifest namespace", async () => {
+    const route = defineEventDescriptor(identity, payload);
+    const dispatcher = new TypedProjectionDispatcher([
+      onProjectionEvent(route, () => undefined),
+    ]);
+    const query = vi.fn(async () => ({
+      rows: [{ namespace: "elsewhere", event_count: "1", ready_at: null }],
+    }));
+    const runtime = createTypedProjectionRuntime(
+      { query } as unknown as Pool,
+      { name: "inventory", generationId: "gen" },
+      dispatcher,
+    );
+    expect(runtime.target.runner.projectionIdentity).toEqual(
+      runtime.target.checkpoint.projectionIdentity,
+    );
+    expect(() => runtime.createSourceBackfill("elsewhere")).toThrow(
+      "single matching",
+    );
+    await expect(
+      runtime.createSourceBackfill("inventory").runPage(),
+    ).rejects.toThrow("namespace differs");
+    expect(query).toHaveBeenCalledTimes(1);
   });
 });

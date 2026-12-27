@@ -39,6 +39,38 @@ const route = defineEventRoute(
 const dispatcher = new TypedProjectionDispatcher([route]);
 ```
 
+## Reusable descriptors and one projection runtime
+
+[`defineEventDescriptor`](../packages/projection-runtime/src/dispatch.ts) declares a
+literal event identity and strict payload schema once. `onProjectionEvent` binds
+one descriptor to a handler, and `onProjectionEvents` binds a nonempty descriptor
+tuple to one discriminated-union handler. Each registered version still performs
+its own identity and payload validation. The existing `defineEventRoute` remains
+supported and uses the same underlying path. A registry accepts both individual
+routes and route arrays; duplicate identity/version combinations remain invalid.
+
+[`createTypedProjectionRuntime`](../packages/projection-runtime/src/typed-runtime.ts)
+uses one immutable projection identity, pool, transaction runner and dispatcher
+to produce a shared live target and a `createSourceBackfill(namespace, options)`
+constructor. Explicit namespaces must match all registered routes and the captured
+manifest. Bootstrap and live use distinct phase contexts; after-bootstrap remains
+a transaction-local hook. Creating the runtime does not implicitly create a
+generation, capture the privileged source, activate it, or start Kafka.
+
+See the compiled [inventory example](../examples/inventory/src/typed-routing.ts)
+for narrowing both event name and schema version and constructing both modes.
+
+```mermaid
+flowchart LR
+    A[Reusable event descriptors] --> B[Typed union routes]
+    B --> C[Projection runtime: one identity + pool]
+    C --> D[Live shared target]
+    C --> E[Source backfill: explicit namespace]
+    E --> F[After-bootstrap transaction]
+    D --> G[Durable projection runner]
+    E --> G
+```
+
 ## One Kafka group, multiple durable projection targets
 
 [`createSharedKafkaProjectionRunner`](../packages/projection-runtime/src/shared-kafka.ts)
@@ -94,6 +126,38 @@ configuration must remain immutable during deployment. Multiple replicas can
 run the same config; multiple differently configured groups should not mutate
 the same projection generation concurrently. This does not assert
 cross-projection atomic visibility; each member commits independently.
+
+## Bounded shared checkpoint reads
+
+The Kafka adapter still reads durable progress before processing each record.
+When the shared members are ordinary `ProjectionCheckpointStore` objects backed
+by the **same Pool**, `minimumNextOffset` reads every member's checkpoint using
+one parameterized PostgreSQL statement (a bounded `unnest` plus left join,
+count and bigint minimum). A missing member returns `undefined`, not the
+minimum of the remaining members. This preserves the lowest durable checkpoint
+boundary and provides one statement snapshot, rather than N independent reads.
+Different pools, structural custom checkpoint implementations and overridden
+stores retain their individual reads. No member transaction, checkpoint write,
+transport acknowledgement, epoch fence or failure semantics changed.
+
+```mermaid
+flowchart LR
+    K[One consumer poll] --> A[Bounded member identities]
+    A --> P[One PostgreSQL checkpoint query]
+    P --> Q{Every member present?}
+    Q -->|Yes| M[Bigint minimum]
+    Q -->|No| U[Undefined: alignment required]
+    M --> T[Existing independent transaction fanout]
+```
+
+Run `npm run build && node examples/inventory/dist/checkpoint-benchmark.js`
+for an in-memory deterministic query-count comparison over 1,000 identical
+polls. With 16, 64 and 256 members, individual reads issue 16,000, 64,000 and
+256,000 query calls while the grouped read issues 1,000 each (16x, 64x and
+256x fewer query calls). This synthetic harness has no actual DB or network;
+its elapsed JS times are **not** PostgreSQL latency or production throughput.
+The shared Kafka integration also checks the actual PostgreSQL SQL path with
+missing members and offsets beyond JavaScript's safe integer range.
 
 ## Direct committed-source backfill
 
@@ -175,3 +239,7 @@ The real integration tests require Docker PostgreSQL/Kafka/CDC. Run with
 `RUN_INTEGRATION=true npx vitest run --no-file-parallelism tests/integration/source-manifest.test.ts tests/integration/shared-kafka-dispatch.test.ts tests/integration/replay-coordinator.test.ts`
 after building. The [direct activation integration](../tests/integration/source-manifest-activation.test.ts) separately checks incomplete/stale manifest refusal, canonical hash/checksum mismatch, activated epoch and offsets, and actual post-switch live events. Test code is not evidence of execution; record exact executed
 revision/environment/results separately.
+
+### Real source backfill page-size comparison (opt-in)
+
+`RUN_SOURCE_BACKFILL_BENCHMARK=true npx vitest run --no-file-parallelism tests/performance/source-backfill-pages.test.ts` uses an isolated PostgreSQL fixture. It appends one fixed 1,024-event source history, then independently captures identical namespaces and folds with page sizes 1, 16, 64 and 128. The benchmark verifies the same event-ID/revision/payload digest and after-bootstrap readiness, reports capture time separately, fold records/s, page p95, actual driver statement and transaction counts, and Node harness CPU. Each page size runs sequentially once (warm-cache/order effects are possible). It measures a synthetic model, not production workload or a live Kafka SLO. No measured claims until it runs.

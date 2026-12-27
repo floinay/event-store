@@ -49,19 +49,34 @@ function identityKey(
   ]);
 }
 
-/** Register a typed, strict payload parser and handler for one exact identity. */
-export function defineEventRoute<
+const descriptorBrand = Symbol("event-descriptor");
+
+/** A reusable event contract carries literal identity and inferred payload type. */
+export interface EventDescriptor<
+  I extends EventRouteIdentity = EventRouteIdentity,
+  S extends z.ZodObject = z.ZodObject,
+> {
+  readonly [descriptorBrand]: true;
+  readonly identity: I;
+  readonly payloadSchema: S;
+}
+
+export type EventOf<D extends EventDescriptor> =
+  D extends EventDescriptor<infer I, infer S>
+    ? RoutedEvent<I, z.output<S>>
+    : never;
+
+type TypedHandler<E> = (
+  client: PoolClient,
+  event: E,
+  context: RouteContext,
+) => Promise<void> | void;
+
+/** Declared once; attach different handlers without repeating identity/schema. */
+export function defineEventDescriptor<
   const I extends EventRouteIdentity,
   S extends z.ZodObject,
->(
-  identity: I,
-  payload: S,
-  handler: (
-    client: PoolClient,
-    event: RoutedEvent<I, z.output<S>>,
-    context: RouteContext,
-  ) => Promise<void> | void,
-): EventRoute {
+>(identity: I, payloadSchema: S): EventDescriptor<I, S> {
   if (
     !/^[a-z][a-z0-9-]{1,62}$/.test(identity.namespace) ||
     !/^[A-Z][A-Za-z0-9]{0,127}$/.test(identity.aggregateType) ||
@@ -71,35 +86,82 @@ export function defineEventRoute<
   )
     throw new TypeError("invalid projection event route identity");
   if (
-    !(payload instanceof z.ZodObject) ||
-    !(payload.def.catchall instanceof z.ZodNever)
+    !(payloadSchema instanceof z.ZodObject) ||
+    !(payloadSchema.def.catchall instanceof z.ZodNever)
   )
     throw new TypeError("event route payload must be a strict Zod object");
-  const frozen = Object.freeze({ ...identity });
+  return Object.freeze({
+    [descriptorBrand]: true as const,
+    identity: Object.freeze({ ...identity }),
+    payloadSchema,
+  });
+}
+
+function assertDescriptor(descriptor: EventDescriptor): void {
+  if (descriptor[descriptorBrand] !== true)
+    throw new TypeError("unregistered event descriptor");
+}
+
+/** Bind exactly one reusable descriptor to a typed handler. */
+export function onProjectionEvent<const D extends EventDescriptor>(
+  descriptor: D,
+  handler: TypedHandler<EventOf<D>>,
+): EventRoute {
+  assertDescriptor(descriptor);
+  const { identity, payloadSchema } = descriptor;
   return Object.freeze({
     [routeBrand]: true as const,
-    identity: frozen,
+    identity,
     async execute(
       client: PoolClient,
       event: StoredEvent,
       context: RouteContext,
     ) {
       if (
-        identityKey(event) !== identityKey(frozen) ||
-        event.schemaVersion !== frozen.schemaVersion
+        identityKey(event) !== identityKey(identity) ||
+        event.schemaVersion !== identity.schemaVersion
       )
         throw new TypeError("event does not match its registered identity");
-      // The discriminants and payload are established by the exact identity
-      // check and strict runtime schema, not a caller type assertion.
+      // Runtime exact identity check and strict schema establish this descriptor's
+      // event type. Parsing stays inside the caller's transaction.
       const matched = {
         ...event,
-        ...frozen,
-        payload: payload.parse(event.payload),
-      } as RoutedEvent<I, z.output<S>>;
+        ...identity,
+        payload: payloadSchema.parse(event.payload),
+      } as unknown as EventOf<D>;
       context.signal.throwIfAborted();
       await handler(client, matched, context);
     },
   });
+}
+
+/** One handler receives a discriminated union of a nonempty descriptor tuple.
+ * Every returned route still validates its own exact identity and payload. */
+export function onProjectionEvents<
+  const D extends readonly [EventDescriptor, ...EventDescriptor[]],
+>(
+  descriptors: D,
+  handler: TypedHandler<EventOf<D[number]>>,
+): readonly EventRoute[] {
+  if (descriptors.length === 0)
+    throw new TypeError("register at least one event descriptor");
+  return Object.freeze(
+    descriptors.map((descriptor: D[number]) =>
+      onProjectionEvent<D[number]>(descriptor, handler),
+    ),
+  );
+}
+
+/** Register a typed, strict payload parser and handler for one exact identity. */
+export function defineEventRoute<
+  const I extends EventRouteIdentity,
+  S extends z.ZodObject,
+>(
+  identity: I,
+  payload: S,
+  handler: TypedHandler<RoutedEvent<I, z.output<S>>>,
+): EventRoute {
+  return onProjectionEvent(defineEventDescriptor(identity, payload), handler);
 }
 
 /** Unowned identities are clean skips; an owned but unknown version is poison. */
@@ -107,7 +169,8 @@ export class TypedProjectionDispatcher {
   readonly #routes = new Map<string, Map<number, EventRoute>>();
   readonly #namespaces = new Set<string>();
 
-  constructor(routes: readonly EventRoute[]) {
+  constructor(registrations: readonly (EventRoute | readonly EventRoute[])[]) {
+    const routes = registrations.flat();
     if (routes.length === 0)
       throw new Error("register at least one event route");
     for (const route of routes) {

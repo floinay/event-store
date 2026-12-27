@@ -375,6 +375,54 @@ export class ProjectionCheckpointStore {
       : BigInt(result.rows[0].next_offset);
   }
 
+  /** Read the minimum across actual stores in one SQL statement when they
+   * share the same Pool. Missing members remain undefined. Custom/subclassed
+   * checkpoint stores retain their own nextOffset behavior. */
+  static async minimumNextOffset(
+    stores: readonly ProjectionCheckpointStore[],
+    topic: string,
+    partition: number,
+  ): Promise<bigint | undefined> {
+    if (stores.length < 1 || stores.length > 256)
+      throw new RangeError("checkpoint members must be 1..256");
+    const first = stores[0]!;
+    if (
+      stores.every(
+        (store) =>
+          Object.getPrototypeOf(store) ===
+            ProjectionCheckpointStore.prototype &&
+          !Object.hasOwn(store, "nextOffset") &&
+          store.pool === first.pool,
+      )
+    ) {
+      const { rows } = await first.pool.query<{
+        present: number;
+        minimum: string | null;
+      }>(
+        `SELECT count(c.next_offset)::int AS present,min(c.next_offset)::text AS minimum
+         FROM unnest($1::text[],$2::uuid[]) AS members(projection_name,generation_id)
+         LEFT JOIN projection_runtime.checkpoints c
+           ON c.projection_name=members.projection_name AND c.generation_id=members.generation_id
+          AND c.topic_name=$3 AND c.partition_no=$4`,
+        [
+          stores.map((store) => store.identity.name),
+          stores.map((store) => store.identity.generationId),
+          topic,
+          partition,
+        ],
+      );
+      const result = rows[0];
+      return result?.present === stores.length && result.minimum !== null
+        ? BigInt(result.minimum)
+        : undefined;
+    }
+    const offsets = await Promise.all(
+      stores.map((store) => store.nextOffset(topic, partition)),
+    );
+    if (offsets.some((offset) => offset === undefined)) return undefined;
+    return (offsets as bigint[]).reduce((a, b) => (a < b ? a : b));
+  }
+
   async ensureAtLowWatermark(
     topic: string,
     partition: number,
@@ -822,3 +870,5 @@ export * from "./row-query.js";
 export * from "./dispatch.js";
 export * from "./source-backfill.js";
 export * from "./shared-kafka.js";
+
+export * from "./typed-runtime.js";

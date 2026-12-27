@@ -9,7 +9,7 @@ import {
   type ConsumedRecord,
   type ProjectionBatchOptions,
   type ProjectionBatchResult,
-  type ProjectionCheckpointStore,
+  ProjectionCheckpointStore,
   type ProjectionHandler,
   type ProjectionIdentity,
   type ProjectionProcessOptions,
@@ -189,10 +189,15 @@ export class SharedProjectionFanout {
     topic: string,
     partition: number,
   ): Promise<bigint | undefined> {
+    const stores = this.#targets.map((target) => target.checkpoint);
+    if (stores.every((store) => store instanceof ProjectionCheckpointStore))
+      return ProjectionCheckpointStore.minimumNextOffset(
+        stores,
+        topic,
+        partition,
+      );
     const offsets = await Promise.all(
-      this.#targets.map((target) =>
-        target.checkpoint.nextOffset(topic, partition),
-      ),
+      stores.map((store) => store.nextOffset(topic, partition)),
     );
     if (offsets.some((offset) => offset === undefined)) return undefined;
     return (offsets as bigint[]).reduce((a, b) => (a < b ? a : b));
