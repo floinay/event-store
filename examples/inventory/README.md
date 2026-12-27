@@ -30,6 +30,29 @@ recovery behavior are exercised by the existing integration suite:
 npm run test:integration
 ```
 
-The next implementation milestone is to back a similar read model with a
-transactional handler, then add a verified historical-generation rebuild and a
-durable snapshot + SSE cursor protocol.
+## Transactional snapshot and SSE demonstration
+
+The separate `npm run demo:inventory-feed` example is loopback-only and requires
+a disposable, already migrated PostgreSQL database named
+`event_store_feed_demo`. Do **not** point it at an existing application
+database. The command creates a synthetic inventory projection generation in
+this dedicated database. The demo uses `ProjectionTransactionRunner` directly
+with synthetic consumed records; it does not start Kafka or claim CDC timing.
+
+```bash
+# Supply credentials for a fresh local demo database only.
+export DATABASE_URL=postgresql://USER:PASSWORD@127.0.0.1:5432/event_store_feed_demo
+MIGRATE_CLUSTER=true npm run migrate
+npm run demo:inventory-feed
+```
+
+The terminal prints a scoped snapshot `curl` command and a live stream `curl`
+command with a random local-demo token. Copy the cursor from the snapshot into
+the stream URL in another terminal. Press Enter in the demo terminal to
+advance the four inventory events. See the full stock state on each event and
+resume via `Last-Event-ID: <last cursor>`. An expired cursor triggers
+`event: resync`; fetch a fresh snapshot before reconnecting. The fixed final
+inventory quantities match the in-memory example. Stop the demo with Enter;
+its data is intentionally retained in the disposable database for inspection.
+The HTTP authorization callback uses a local random token solely for this
+demo, not a production authentication system.

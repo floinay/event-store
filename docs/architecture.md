@@ -246,13 +246,12 @@ const consumer = await worker.start();
 // Disconnect this replay consumer when the workflow hands off or fails.
 ```
 
-Use a unique replay topic and group for each rebuild run. Never reuse a topic
+Use a unique replay topic and the stable `replayConsumerGroupId(identity)` for each rebuild run. Never reuse a topic
 name with different contents under the same generation/checkpoint. Projection
 handlers must restrict their transactional model writes to this generation.
 Read-model barrier recording/reconciliation and activation are not performed
 by this worker; the coordinator's independent verification remains necessary.
-A building-generation write lock alone does not prove an atomic online
-catch-up/switch, or that the coordinator's verification snapshot remains valid.
+See the fenced replay-to-live handoff below for the coordinator proof and its write-pause boundary.
 
 See the [batch selection and failure-routing unit tests](../tests/unit/replay-batching.test.ts)
 and [Kafka adapter integration test](../tests/integration/kafka-replay-batch.test.ts).
@@ -263,7 +262,7 @@ distinct from the earlier eight-case single-record SIGKILL test; see
 [reliability evidence](reliability-evidence.md) for the exact revisions and
 limitations.
 
-## Proposed next architecture: rebuilding and live views
+## Rebuilding and live views
 
 The runtime includes inboxes, checkpoints, schema upcasting, generation records
 and the bounded batch API above. The existing
@@ -271,10 +270,10 @@ and the bounded batch API above. The existing
 and a temporary replay connector, checks 24 partition barriers, verified
 consumer lag and full-fold checksum, and updates generation statuses in one
 transaction. See its [operator workflow](../tools/replay/README.md).
-Those are existing code paths, not a proof that an arbitrary read model has a
-race-free snapshot or online generation handoff; the application must supply
-valid verification and read-model routing. The following combined live-view
-design is a target, not an implemented end-to-end feature.
+The source and generation fences protect the proof and seed live offsets. The
+application must supply a valid independent full-fold checksum and lifecycle
+policy. The snapshot feed reference below resolves the active generation and
+provides durable scope-local snapshots and SSE updates.
 
 ```mermaid
 flowchart LR
@@ -338,8 +337,8 @@ introducing application-specific business code.
   [validation results](reliability-evidence.md).
 - Kafka replay worker mode: `tests/unit/replay-batching.test.ts`,
   `tests/integration/kafka-replay-batch.test.ts`.
-- Complete online historical rebuild/cutover and live API: proposed; test before
-  making guarantee claims.
+- Fenced historical rebuild/cutover: `tests/integration/replay-coordinator.test.ts`.
+- Snapshot feed: `tests/integration/snapshot-feed.test.ts` and `tests/unit/snapshot-feed-http.test.ts`.
 - Measurements: [benchmark methodology](benchmarks.md).
 
 ## Fenced replay-to-live handoff
@@ -374,5 +373,47 @@ sequenceDiagram
 
 The [real connector integration test](../tests/integration/replay-coordinator.test.ts)
 exercises independent observer rejection, committed proof, and delivery after
-activation; it requires PostgreSQL/Kafka/Connect. Its execution is pending
-until the exact commit runs in a Docker environment.
+activation; it requires PostgreSQL/Kafka/Connect. Tested on exact commit
+`4ff19e282d00b848045a625373d61085dc7b08cc` (three test cases passed). See
+[reliability evidence](reliability-evidence.md) for details and limitations.
+
+## Scope-local durable snapshot + SSE
+
+[`updateProjectionSnapshot`](../packages/projection-runtime/src/feed.ts) takes
+the projection transaction client and a callback which mutates/reads the
+model. A transaction-scoped advisory lock serializes writers of the same
+generation/scope **before** the callback derives its state. The scope revision,
+full replacement state and retained change rows are committed together with
+the inbox/checkpoint. Use a consistent scope-lock order when one transaction
+touches multiple scopes. Scope state is deliberately bounded to 256 KiB.
+
+```mermaid
+sequenceDiagram
+    participant K as Kafka worker
+    participant P as PostgreSQL
+    participant H as HTTP/SSE handler
+    participant B as Browser
+    K->>P: Begin projection transaction; deduplicate; lock scope
+    K->>P: Mutate model; publish revision and full snapshot; checkpoint
+    K->>P: Commit
+    B->>H: GET snapshot (authenticated scope)
+    H->>P: Read active generation + state + revision
+    H-->>B: State and cursor
+    B->>H: GET stream?cursor=...
+    H->>P: Read retained changes after cursor in active generation
+    H-->>B: SSE id + replacement state
+    Note over B,H: Reconnect with Last-Event-ID
+    H-->>B: resync event if gap, invalid cursor or switched generation
+```
+
+[`PostgresSnapshotFeed`](../packages/projection-runtime/src/feed.ts) reads a
+consistent active-state snapshot or a bounded page in one SQL statement. Each
+cursor binds the projection, scope, generation and monotonic revision. It is
+not an auth credential. The HTTP adapter requires a caller-supplied real
+identity/scope authorization check on every request and poll. It limits
+connections, page size, retained revisions and socket drain time; it does not
+maintain an unbounded client queue. A client closes its EventSource upon
+`resync`, fetches the latest snapshot and opens a new stream. This reference
+uses full snapshots and periodic polling, not a production high-fanout broker.
+The [inventory SSE demo](../examples/inventory/README.md) uses the actual
+projection runner with synthetic events and a disposable local database.

@@ -70,6 +70,8 @@ that proof.
 Run `npm run demo:inventory` after installing the dependencies to exercise the
 public aggregate and projection transformation APIs without Docker. See the
 [example](examples/inventory/README.md) for its explicit in-memory limitations.
+For a disposable local PostgreSQL database, `npm run demo:inventory-feed`
+illustrates the transactional snapshot/SSE protocol and reconnect behavior.
 
 ## Tests
 

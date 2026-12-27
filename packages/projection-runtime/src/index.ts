@@ -811,3 +811,5 @@ export class OrderedProjectionConsumer {
 export { KafkaProjectionRunner } from "./kafka.js";
 export type { KafkaProjectionConfig } from "./kafka.js";
 export type { KafkaReplayBatchOptions } from "./replay-batching.js";
+
+export * from "./feed.js";

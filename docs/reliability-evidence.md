@@ -129,3 +129,25 @@ JSON schema compatibility also passed.
 No replay generation was activated in a live system. This scenario does
 not establish a verified 24-partition historical fold, online cutover,
 snapshot/SSE guarantees or batch-throughput improvements.
+
+## Fenced replay-to-live coordinator (real connector)
+
+Tested exact commit `4ff19e282d00b848045a625373d61085dc7b08cc` on Apple Silicon
+Mac using Docker Desktop 29.7.2, PostgreSQL 18.4, Kafka 4.3.1, CDC fixture and
+Node 24.13.1. Build passed.
+
+```bash
+npm run build
+RUN_INTEGRATION=true npx vitest run --no-file-parallelism tests/integration/replay-coordinator.test.ts
+```
+
+**3/3 cases passed**, 63.64 seconds total (63.10 seconds tests). Verified the
+coordinator rejected observer/forged barrier rows without a durable model
+transaction, partition-key mapping of all 24 barriers, rejection of the wrong
+Kafka consumer group, successful canonical replay-worker activation, and
+equality of the live model checksum with the authoritative fold after new
+events. Existing Docker inventories (15 containers, 29 volumes, 3 networks,
+6 running containers) were unchanged; fixture resources were cleaned.
+This is a bounded write-pause fixture, not proof of zero-downtime operation,
+production data throughput or a latency SLO. Concurrent workload/fault
+validation of the full cutover is still separate from this test.
