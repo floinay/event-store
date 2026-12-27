@@ -1,0 +1,294 @@
+{
+  "benchmark": "matched-rate synthetic public fixture; query visibility polling is bounded observation, not exact commit timestamp",
+  "revision": "8519021626651532abb4d1d3f0a97b9704efa670",
+  "node": "v24.13.1",
+  "arch": "arm64",
+  "parameters": {
+    "rate": 20,
+    "warmup": 80,
+    "repeats": 3,
+    "samples": 120,
+    "streamCount": 64,
+    "maxInflight": 16,
+    "projections": 2,
+    "mutationsPerProjectionEvent": 20,
+    "rebuildPageSize": 16,
+    "pollIntervalMs": 25
+  },
+  "results": [
+    {
+      "repeat": 0,
+      "phase": "steady-live",
+      "offered": 120,
+      "offeredRate": 20,
+      "offerWallMs": 5950.159625,
+      "offeredActualRate": 19.999463459772308,
+      "schedulerLateness": {
+        "samples": 120,
+        "mean": 0.19849933333340838,
+        "p95": 1.0023749999963911
+      },
+      "completed": 120,
+      "dropped": 0,
+      "errors": [],
+      "goodputEventsPerSecond": 19.894929076857476,
+      "measurementWallMs": 6031.687749999997,
+      "invokeToAckMs": {
+        "samples": 120,
+        "mean": 5.823372941666943,
+        "p95": 10.449708999993163
+      },
+      "invokeToKafkaFirstReceiptMs": {
+        "samples": 120,
+        "mean": 22.46142669166681,
+        "p95": 39.30512499999895
+      },
+      "invokeToBothProjectionsVisibleMs": {
+        "samples": 120,
+        "mean": 199.4707549166673,
+        "p95": 447.56141700000444
+      },
+      "rawKafkaObserverToBothVisibleMs": {
+        "samples": 120,
+        "mean": 177.00932822500047,
+        "p95": 415.674583
+      },
+      "negativeObserverDeltas": 0,
+      "duplicateKafkaReceipts": 0,
+      "fixedManifestCaptured": null,
+      "rebuild": null,
+      "activationRefused": null,
+      "fixtureContainers": {
+        "postgres": {
+          "cpuUsec": "2571633",
+          "readBytes": "0",
+          "writeBytes": "8134656",
+          "memoryBefore": "174276608",
+          "memoryAfter": "161628160"
+        },
+        "kafka": {
+          "cpuUsec": "3228644",
+          "readBytes": "0",
+          "writeBytes": "61440",
+          "memoryBefore": "640897024",
+          "memoryAfter": "891236352"
+        },
+        "connect": {
+          "cpuUsec": "2682847",
+          "readBytes": "0",
+          "writeBytes": "0",
+          "memoryBefore": "619196416",
+          "memoryAfter": "627994624"
+        }
+      },
+      "normalizedPer1000CompletedLiveEvents": {
+        "containers": {
+          "postgres": {
+            "cpuMsPer1000": 21430.275,
+            "readBytesPer1000": 0,
+            "writeBytesPer1000": 67788800
+          },
+          "kafka": {
+            "cpuMsPer1000": 26905.36666666667,
+            "readBytesPer1000": 0,
+            "writeBytesPer1000": 512000
+          },
+          "connect": {
+            "cpuMsPer1000": 22357.05833333333,
+            "readBytesPer1000": 0,
+            "writeBytesPer1000": 0
+          }
+        },
+        "serviceCpuMs": 1916.6666666666667,
+        "harnessCpuMs": 13160.066666666668,
+        "postgresWalBytes": 43116266.666666664
+      },
+      "serviceCpuDeltaMs": 230,
+      "serviceRssBefore": 123289600,
+      "serviceRssAfter": 125403136,
+      "harnessCpuMs": 1579.208,
+      "harnessRssBefore": 174899200,
+      "harnessRssAfter": 199491584,
+      "postgresWalBytes": "5173952",
+      "firstModelDigest": "029cd7df479860df103f2af2ae918e14eb1611c895c9df185308ebc0b95e098c",
+      "secondModelDigest": "029cd7df479860df103f2af2ae918e14eb1611c895c9df185308ebc0b95e098c"
+    },
+    {
+      "repeat": 1,
+      "phase": "steady-live",
+      "offered": 120,
+      "offeredRate": 20,
+      "offerWallMs": 5949.02900000001,
+      "offeredActualRate": 20.003264398274037,
+      "schedulerLateness": {
+        "samples": 120,
+        "mean": 0.16293167500201283,
+        "p95": 1.1194170000089798
+      },
+      "completed": 120,
+      "dropped": 0,
+      "errors": [],
+      "goodputEventsPerSecond": 19.652031977068468,
+      "measurementWallMs": 6106.238792000004,
+      "invokeToAckMs": {
+        "samples": 120,
+        "mean": 4.683846916666031,
+        "p95": 6.236249999987194
+      },
+      "invokeToKafkaFirstReceiptMs": {
+        "samples": 120,
+        "mean": 18.843030916665885,
+        "p95": 28
+      },
+      "invokeToBothProjectionsVisibleMs": {
+        "samples": 120,
+        "mean": 101.70541981666587,
+        "p95": 125.57050000000163
+      },
+      "rawKafkaObserverToBothVisibleMs": {
+        "samples": 120,
+        "mean": 82.86238889999998,
+        "p95": 105.48675000001094
+      },
+      "negativeObserverDeltas": 0,
+      "duplicateKafkaReceipts": 0,
+      "fixedManifestCaptured": null,
+      "rebuild": null,
+      "activationRefused": null,
+      "fixtureContainers": {
+        "postgres": {
+          "cpuUsec": "2816366",
+          "readBytes": "0",
+          "writeBytes": "7610368",
+          "memoryBefore": "161697792",
+          "memoryAfter": "166682624"
+        },
+        "kafka": {
+          "cpuUsec": "1385131",
+          "readBytes": "0",
+          "writeBytes": "77824",
+          "memoryBefore": "889516032",
+          "memoryAfter": "1056579584"
+        },
+        "connect": {
+          "cpuUsec": "1424851",
+          "readBytes": "0",
+          "writeBytes": "466944",
+          "memoryBefore": "627961856",
+          "memoryAfter": "624590848"
+        }
+      },
+      "normalizedPer1000CompletedLiveEvents": {
+        "containers": {
+          "postgres": {
+            "cpuMsPer1000": 23469.716666666667,
+            "readBytesPer1000": 0,
+            "writeBytesPer1000": 63419733.333333336
+          },
+          "kafka": {
+            "cpuMsPer1000": 11542.758333333333,
+            "readBytesPer1000": 0,
+            "writeBytesPer1000": 648533.3333333334
+          },
+          "connect": {
+            "cpuMsPer1000": 11873.758333333333,
+            "readBytesPer1000": 0,
+            "writeBytesPer1000": 3891200
+          }
+        },
+        "serviceCpuMs": 1583.3333333333333,
+        "harnessCpuMs": 12308.366666666667,
+        "postgresWalBytes": 38721866.666666664
+      },
+      "serviceCpuDeltaMs": 190,
+      "serviceRssBefore": 125403136,
+      "serviceRssAfter": 87277568,
+      "harnessCpuMs": 1477.004,
+      "harnessRssBefore": 200163328,
+      "harnessRssAfter": 174489600,
+      "postgresWalBytes": "4646624",
+      "firstModelDigest": "25f2c7b1a2adfd26f8e6cfb54084f2dff2cf63702af4c1047a371b03053ebb60",
+      "secondModelDigest": "25f2c7b1a2adfd26f8e6cfb54084f2dff2cf63702af4c1047a371b03053ebb60"
+    },
+    {
+      "repeat": 2,
+      "phase": "live-rebuild-attempt",
+      "offered": 120,
+      "offeredRate": 20,
+      "offerWallMs": 5949.833666000006,
+      "offeredActualRate": 20.00055912151274,
+      "schedulerLateness": {
+        "samples": 120,
+        "mean": 0.34244365000085963,
+        "p95": 1.346333000008599
+      },
+      "completed": 120,
+      "dropped": 0,
+      "errors": [],
+      "goodputEventsPerSecond": 19.978219857920823,
+      "measurementWallMs": 6006.541165999995,
+      "invokeToAckMs": {
+        "samples": 120,
+        "mean": 4.9423691166676385,
+        "p95": 8.342582999990555
+      },
+      "invokeToKafkaFirstReceiptMs": {
+        "samples": 120,
+        "mean": 18.061717741667234,
+        "p95": 28.339458000002196
+      },
+      "invokeToBothProjectionsVisibleMs": {
+        "samples": 120,
+        "mean": 70.89428263333345,
+        "p95": 105.46641599999566
+      },
+      "rawKafkaObserverToBothVisibleMs": {
+        "samples": 120,
+        "mean": 52.832564891666216,
+        "p95": 77.5235410000023
+      },
+      "negativeObserverDeltas": 0,
+      "duplicateKafkaReceipts": 0,
+      "fixedManifestCaptured": 320,
+      "rebuild": {
+        "outcome": "ready",
+        "durationMs": 2883.129958999998,
+        "error": null
+      },
+      "activationRefused": "stale",
+      "fixtureContainers": {
+        "postgres": {
+          "cpuUsec": "2854352",
+          "readBytes": "0",
+          "writeBytes": "15106048",
+          "memoryBefore": "169385984",
+          "memoryAfter": "201396224"
+        },
+        "kafka": {
+          "cpuUsec": "1373474",
+          "readBytes": "0",
+          "writeBytes": "77824",
+          "memoryBefore": "1056866304",
+          "memoryAfter": "1067978752"
+        },
+        "connect": {
+          "cpuUsec": "1344788",
+          "readBytes": "0",
+          "writeBytes": "0",
+          "memoryBefore": "624734208",
+          "memoryAfter": "626024448"
+        }
+      },
+      "normalizedPer1000CompletedLiveEvents": null,
+      "serviceCpuDeltaMs": 200,
+      "serviceRssBefore": 87277568,
+      "serviceRssAfter": 91439104,
+      "harnessCpuMs": 1787.546,
+      "harnessRssBefore": 175669248,
+      "harnessRssAfter": 219824128,
+      "postgresWalBytes": "11300616",
+      "firstModelDigest": "2bc15612e3fb39904adc6144c4c8851d4264232640fc8316cfc75cfb77ff9fca",
+      "secondModelDigest": "2bc15612e3fb39904adc6144c4c8851d4264232640fc8316cfc75cfb77ff9fca"
+    }
+  ]
+}
