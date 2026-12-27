@@ -33,16 +33,21 @@ npm run test:integration
 ## Transactional snapshot and SSE demonstration
 
 The separate `npm run demo:inventory-feed` example is loopback-only and requires
-a disposable, already migrated PostgreSQL database named
-`event_store_feed_demo`. Do **not** point it at an existing application
-database. The command creates a synthetic inventory projection generation in
+a disposable local PostgreSQL **cluster** containing an already migrated
+`event_store` database, cloned to `event_store_feed_demo`. Do **not** run
+this on a cluster with an existing application database. The repository
+migrations hard-code the database name `event_store`. The command creates a synthetic inventory projection generation in
 this dedicated database. The demo uses `ProjectionTransactionRunner` directly
 with synthetic consumed records; it does not start Kafka or claim CDC timing.
 
 ```bash
-# Supply credentials for a fresh local demo database only.
-export DATABASE_URL=postgresql://USER:PASSWORD@127.0.0.1:5432/event_store_feed_demo
+# On a freshly initialized disposable local PostgreSQL cluster only,
+# create the event_store database as cluster admin, then migrate it.
+export DATABASE_URL=postgresql://USER:PASSWORD@127.0.0.1:5432/event_store
 MIGRATE_CLUSTER=true npm run migrate
+# Clone migrated database from the maintenance DB (no other connections).
+psql "$DATABASE_URL" -c "\\connect postgres" -c 'CREATE DATABASE event_store_feed_demo TEMPLATE event_store OWNER event_store_owner;'
+export DATABASE_URL=postgresql://USER:PASSWORD@127.0.0.1:5432/event_store_feed_demo
 npm run demo:inventory-feed
 ```
 
