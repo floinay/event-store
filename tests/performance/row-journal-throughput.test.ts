@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import {
@@ -20,10 +21,11 @@ import { EventStoreStack } from "../fixtures/event-store-stack.js";
 
 const suite =
   process.env.RUN_ROW_BENCHMARK === "true" ? describe : describe.skip;
-const iterations = 40,
-  repeats = 3,
-  warmup = 5;
-const profiles = [1, 20, 100] as const;
+const attribution = process.env.ROW_CPU_ATTRIBUTION === "true";
+const iterations = attribution ? 240 : 40,
+  repeats = attribution ? 2 : 3,
+  warmup = attribution ? 80 : 5;
+const profiles = attribution ? [20] : [1, 20, 100];
 function record(offset: number): ConsumedRecord {
   const event: StoredEvent = {
     eventId: uuidv7(),
@@ -64,6 +66,22 @@ function record(offset: number): ConsumedRecord {
 }
 function mutations(index: number, size: number): RowMutation[] {
   return Array.from({ length: size }, (_, row) => {
+    if (attribution) {
+      const stream = index % 64,
+        pass = Math.floor(index / 64);
+      const entityId = `stream-${stream}-row-${row}`;
+      return pass > 0 && pass % 3 === 0 && row % 3 === 0
+        ? { entityId, kind: "delete" }
+        : {
+            entityId,
+            kind: "upsert",
+            state: {
+              quantity: index + row,
+              payload: "x".repeat(128),
+              flag: row % 2 === 0,
+            },
+          };
+    }
     const entityId = `row-${index % 5}-${row}`;
     return index >= 5 && index % 3 === 0 && row % 3 === 0
       ? { entityId, kind: "delete" }
@@ -100,6 +118,7 @@ interface Result {
   statementCount: number;
   walBytes: string;
   harnessCpuMs: number;
+  postgresCpuMs?: number | null;
   harnessRssBefore: number;
   harnessRssAfter: number;
   digest: string;
@@ -178,6 +197,9 @@ suite("bounded synthetic incremental projection mutation benchmark", () => {
       const before = await pool.query<{ lsn: string }>(
         "SELECT pg_current_wal_insert_lsn()::text AS lsn",
       );
+      const pgCpuBefore = attribution
+        ? (await stack.benchmarkCgroupCounters()).postgres?.cpuUsec
+        : null;
       const harnessRssBefore = process.memoryUsage().rss,
         cpuStart = process.cpuUsage(),
         start = performance.now();
@@ -192,6 +214,9 @@ suite("bounded synthetic incremental projection mutation benchmark", () => {
       const elapsedMs = performance.now() - start,
         cpu = process.cpuUsage(cpuStart),
         harnessRssAfter = process.memoryUsage().rss;
+      const pgCpuAfter = attribution
+        ? (await stack.benchmarkCgroupCounters()).postgres?.cpuUsec
+        : null;
       const wal = await pool.query<{ bytes: string }>(
         "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(),$1::pg_lsn)::text AS bytes",
         [before.rows[0]!.lsn],
@@ -232,6 +257,14 @@ suite("bounded synthetic incremental projection mutation benchmark", () => {
         statementCount,
         walBytes: wal.rows[0]!.bytes,
         harnessCpuMs: (cpu.user + cpu.system) / 1000,
+        ...(attribution
+          ? {
+              postgresCpuMs:
+                pgCpuBefore && pgCpuAfter
+                  ? Number(BigInt(pgCpuAfter) - BigInt(pgCpuBefore)) / 1000
+                  : null,
+            }
+          : {}),
         harnessRssBefore,
         harnessRssAfter,
         digest,
@@ -256,8 +289,13 @@ suite("bounded synthetic incremental projection mutation benchmark", () => {
         expect(first.digest).toBe(second.digest);
         results.push(first, second);
       }
-    console.info(
-      `ROW_JOURNAL_BENCHMARK ${JSON.stringify({ iterations, repeats, warmup, results })}`,
+    const output = JSON.stringify(
+      { attribution, iterations, repeats, warmup, results },
+      null,
+      2,
     );
+    if (process.env.ROW_BENCHMARK_OUTPUT)
+      writeFileSync(process.env.ROW_BENCHMARK_OUTPUT, output + "\n");
+    console.info(`ROW_JOURNAL_BENCHMARK ${output}`);
   }, 180_000);
 });
