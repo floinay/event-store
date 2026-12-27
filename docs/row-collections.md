@@ -161,20 +161,36 @@ and mutation-invalidated cursor, lease release and idle maintenance.
 ## Mutation batch cost
 
 The [row-journal implementation](../packages/projection-runtime/src/row-journal.ts)
-uses one data-modifying CTE for the row values and journal insert, rather than
-round-tripping for each mutation. Unique entity IDs make the upserts/deletes
-disjoint under the binding lock; ordinal position determines journal order.
-Single-row mutations bypass the JSON array decoding path. Empty mutations
-preserve the current head without a write, and retention only updates the floor
-when it actually removes a prefix. These are implementation optimizations;
-the public mutation API and transaction semantics remain unchanged.
+retains the prior per-row SQL path by default. The additive policy field
+`mutationStrategy: "batched"` explicitly selects one data-modifying CTE for
+the row values and journal insert, reducing client round trips. Unique entity
+IDs make the upserts/deletes disjoint under the binding lock; ordinal position
+determines journal order. In batched mode single-row mutations bypass JSON-array
+decoding. Empty mutations preserve the current head without a write, and
+retention only updates the floor when it removes a prefix, in either mode.
+The public mutation API and transaction semantics remain unchanged.
+
+```ts
+await updateProjectionRows(client, identity, scope, deriveMutations); // prior per-row SQL
+await updateProjectionRows(client, identity, scope, deriveMutations, {
+  mutationStrategy: "batched", // explicitly selected after workload acceptance
+});
+```
+
+The [matched-rate and isolated CPU results](matched-rate-benchmark.md) found
+higher PostgreSQL CPU in some wider-key workloads with batching, despite
+fewer SQL calls and better throughput in other profiles. No automatic row-count
+threshold is assumed. Use the opt-in only after measuring the intended workload;
+the default avoids forcing a batch SQL tradeoff onto existing callers.
 
 ```mermaid
 flowchart LR
   H[Transaction and binding fence] --> V[Validated distinct row mutations]
-  V -->|single| S[Single-row SQL CTE]
-  V -->|multiple| B[Set-based SQL CTE with ordinality]
-  S --> R[Row state and journal]
+  V -->|default| P[Per-row SQL]
+  V -->|opt-in batched, single| S[Single-row SQL CTE]
+  V -->|opt-in batched, multiple| B[Set-based SQL CTE with ordinality]
+  P --> R[Row state and journal]
+  S --> R
   B --> R
   R --> C[Durable checkpoint and commit]
 ```

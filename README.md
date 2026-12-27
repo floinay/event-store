@@ -28,7 +28,9 @@ cover [projection transaction batching](docs/benchmarks.md#measured-incremental-
 and [native IndexedDB replication](docs/row-replica-benchmark.md). These are
 measured comparisons with the previous public baseline, not a production SLO.
 The [matched-rate acceptance](docs/matched-rate-benchmark.md) records a
-remaining PostgreSQL CPU tradeoff; uniform resource savings are not established.
+PostgreSQL CPU tradeoff for batched mutation SQL. The previous per-row SQL
+default is preserved and batching is explicit opt-in; uniform resource savings
+are not established.
 
 ```text
 gRPC client

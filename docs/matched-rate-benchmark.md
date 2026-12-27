@@ -199,8 +199,15 @@ threshold or reverting every 20-row batch is therefore not justified by these
 results. **The PostgreSQL CPU tradeoff remains unresolved; do not treat this
 reference as having passed a uniform speed/resource parity gate.** Further
 query-level attribution and target-workload optimization require a separate
-bounded investigation. No candidate tuning or production change was made
-merely to improve a single synthetic number.
+bounded investigation. No speculative automatic threshold or production change was made. To avoid
+forcing the observed batch CPU tradeoff on existing callers, the final
+reference retains its previous per-row SQL default; batch SQL remains
+explicit opt-in via [mutationStrategy](row-collections.md#mutation-batch-cost).
+The exact earlier `8519021` measured candidate implicitly used batching; the
+results above remain historical evidence for that path, not a fresh matched
+measurement of the final default. The prior row SQL path is preserved, but
+whole-system performance parity for the final default or an external system
+is not established.
 
 [Raw attribution evidence](benchmark-results/row-cpu-attribution-20261227.json).
 Use the separately built baseline module as in the earlier row-journal

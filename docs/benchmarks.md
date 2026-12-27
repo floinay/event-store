@@ -107,7 +107,10 @@ full journal hashes match exactly in every pair. No source mutation is
 performed outside the projection transaction.
 
 Baseline `c83ac010aac4b1a4961fb42fa566b3ec5eb6dd75`, candidate row mutation
-code `103f92e7702c7073d13e21d8d39630464cfc7407`. Both compiled implementations
+code `103f92e7702c7073d13e21d8d39630464cfc7407`. At that revision batched
+SQL was implicit; it is now an [explicit opt-in strategy](row-collections.md#mutation-batch-cost)
+and the earlier per-row default has been retained. The benchmark harness
+selects batch mode explicitly for the candidate. Both compiled implementations
 run in the same test process and share the same isolated PostgreSQL instance;
 each run uses an independent generation and binding. Apple M3 Max arm64,
 Docker Desktop 29.7.2 (10 logical CPUs, about 20.7 GB assigned memory),
