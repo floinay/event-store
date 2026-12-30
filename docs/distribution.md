@@ -91,3 +91,37 @@ and dependency review, and a tested publishing process. The event store's
 online generation cutover, capacity/failure limits, and application-specific
 authorization are unrelated to the package format; they do not become
 production-ready merely because the libraries can be installed.
+
+## Dependency audit (30 December 2026)
+
+The locked production graph on the merged baseline reported six vulnerable
+packages: four high severity and two moderate. The focused follow-up updates
+only compatible versions, without changing the Kafka native dependency:
+
+| Dependency    | Baseline | Candidate | Reason                                                                                                                                                               |
+| ------------- | -------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| zod           | 4.4.3    | 4.6.7     | [Oversized collection memory exhaustion](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5); runtime validation                                                      |
+| @grpc/grpc-js | 1.14.4   | 1.14.7    | [Unauthorized certificate reported by getAuthContext](https://github.com/advisories/GHSA-m9gg-hp2v-232j); service selects critical traffic using certificate subject |
+| js-yaml       | 4.3.1    | 4.3.3     | [Merge-key CPU exhaustion](https://github.com/advisories/GHSA-2883-xcg3-v3hh); transitive                                                                            |
+| protobufjs    | 7.6.5    | 7.6.6     | [Recursion during Any conversion](https://github.com/advisories/GHSA-vr58-973w-rrxh); runtime protobuf decoder dependency                                            |
+| semver        | 7.8.5    | 7.8.6     | [ReDoS in range parsing](https://github.com/advisories/GHSA-rfgr-cjwv-66j6); transitive                                                                              |
+| tar           | 7.5.22   | unchanged | [High-severity extraction containment advisory](https://github.com/advisories/GHSA-mhqm-9wj8-w7r4) and additional advisories                                         |
+
+`npm audit --omit=dev --json` against the candidate lock reports only
+one high package-level finding (`tar`, 34 advisory entries at check time),
+down from six. It still exits unsuccessfully. Both Kafka 1.10.0 and the
+then-current 1.11.1 require `tar ^7.5.16`; the latest node-pre-gyp 2.0.3
+requires `tar ^7.4.0`. The advisory range includes all of v7; a patched
+v8 is outside these declared ranges. The native installer imports tar to
+extract the downloaded binary. No Event Store runtime path for arbitrary
+user tar extraction was found in source review, but an install-time
+dependency is still a supply-chain exposure and remains in the production
+audit graph. No major override or audit suppression is made.
+
+The preview is not security-certified and must not be published while
+this gate is unresolved. A compatible upstream native installer/Kafka
+release, or separately reviewed and tested dependency replacement, is
+required. Verify real native installation and PostgreSQL/Kafka suites on
+the supported platforms. The scan describes the date and exact development
+lock; external consumer transitive resolutions and future advisories can
+differ.
