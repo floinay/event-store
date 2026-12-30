@@ -20,12 +20,15 @@
     "lint": "eslint .",
     "format": "prettier --check .",
     "test:json-schema-compat": "node tools/check-json-schema-compatibility.mjs",
+    "test:local-consumer": "npm run build && node tools/check-local-consumer.mjs",
     "migrate": "npm run build && node tools/migrate/dist/index.js",
     "bootstrap": "npm run build && node tools/bootstrap/dist/index.js",
     "reconcile": "npm run build && node tools/reconcile/dist/index.js",
     "pitr:verify": "npm run build && node tools/pitr-verify/dist/index.js",
     "replay:connector": "npm run build && node tools/replay/dist/index.js",
-    "benchmark": "npm run build && node tools/benchmark/dist/index.js"
+    "benchmark": "npm run build && node tools/benchmark/dist/index.js",
+    "demo:inventory": "npm run build && node examples/inventory/dist/demo.js",
+    "demo:inventory-feed": "npm run build && node examples/inventory/dist/feed-demo.js"
   },
   "devDependencies": {
     "@confluentinc/kafka-javascript": "1.10.0",

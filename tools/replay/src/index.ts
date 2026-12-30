@@ -1,14 +1,25 @@
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { KafkaJS } from "@confluentinc/kafka-javascript";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 import { partitionKey } from "@event-store/contracts";
 import { PostgresEventStore } from "@event-store/postgres-store";
 
-export interface ReplayIdentity {
+export interface GenerationIdentity {
   projectionName: string;
   generationId: string;
+}
+
+export interface ReplayIdentity extends GenerationIdentity {
   replayId: string;
+}
+
+export interface SourceManifestVerification {
+  /** The complete event namespace consumed by this projection. */
+  namespace: string;
+  /** Verified identity of the live broker cluster, not a host or label. */
+  liveClusterEpoch: string;
+  checksums: () => Promise<{ expected: string; actual: string }>;
 }
 
 export interface ReplayVerification {
@@ -20,6 +31,8 @@ export interface ReplayVerification {
   kafkaLag: () => Promise<bigint>;
   /** The replay projection consumer group that committed every barrier. */
   consumerGroupId: string;
+  /** Optional verified live Kafka cluster identity for epoch-aware consumers. */
+  liveClusterEpoch?: string;
   /** Projection-specific deterministic full-fold and rebuilt-model checksums. */
   checksums: () => Promise<{ expected: string; actual: string }>;
 }
@@ -104,6 +117,19 @@ export function replaySlotName(replayId: string): string {
 export function replayTopicName(replayId: string): string {
   assertReplayId(replayId);
   return `event-store.replay.${replayId}.v1`;
+}
+
+/** Stable group identity shared by the coordinator and the actual replay worker. */
+export function replayConsumerGroupId(identity: ReplayIdentity): string {
+  return `projection-replay-${createHash("sha256")
+    .update(
+      JSON.stringify([
+        identity.projectionName,
+        identity.generationId,
+        identity.replayId,
+      ]),
+    )
+    .digest("hex")}`;
 }
 
 /** PostgreSQL replication-slot names have a 63-byte limit. */
@@ -284,7 +310,7 @@ export class ReplayCoordinator {
     private readonly replayReplicationFactor = 3,
   ) {}
 
-  async createGeneration(identity: ReplayIdentity): Promise<void> {
+  async createGeneration(identity: GenerationIdentity): Promise<void> {
     await this.pool.query(
       `INSERT INTO projection_runtime.generations(projection_name,generation_id,status,created_at)
        VALUES ($1,$2,'building',clock_timestamp())
@@ -347,56 +373,59 @@ export class ReplayCoordinator {
     );
   }
 
+  /** Optional observer API. Evidence is accepted only after the actual model
+   * transaction has committed its inbox and checkpoint; activation independently
+   * reconstructs evidence, so a crash before this call cannot lose proof. */
   async recordBarrier(
     identity: ReplayIdentity,
     record: ConsumedReplayRecord,
   ): Promise<void> {
-    const partition = record.partition;
-    if (!Number.isInteger(partition) || partition < 0 || partition >= 24)
-      throw new RangeError("replay barrier partition must be 0..23");
-    if (record.topic !== replayTopicName(identity.replayId))
-      throw new Error("replay barrier came from the wrong Kafka topic");
-    let offset: bigint;
-    let envelope: { eventId?: unknown };
+    const client = await this.pool.connect();
     try {
-      offset = BigInt(record.offset);
-      envelope = JSON.parse(record.value.toString()) as { eventId?: unknown };
-    } catch {
-      throw new Error("replay barrier is not a valid Kafka event record");
+      const proof = await this.durableBarriers(client, identity);
+      const hash = createHash("sha256").update(record.value).digest("hex");
+      if (
+        !proof.some(
+          (row) =>
+            row.partition_no === record.partition &&
+            row.topic_name === record.topic &&
+            BigInt(row.kafka_offset) === BigInt(record.offset) &&
+            row.envelope_sha256 === hash,
+        )
+      )
+        throw new Error("replay barrier lacks a committed model transaction");
+    } finally {
+      client.release();
     }
-    if (offset < 0n || typeof envelope.eventId !== "string")
-      throw new Error("replay barrier is not a valid Kafka event record");
-    const eventId = envelope.eventId;
-    const event = await this.pool.query<{
+  }
+
+  private async durableBarriers(client: PoolClient, identity: ReplayIdentity) {
+    const { rows } = await client.query<{
+      topic_name: string;
+      partition_no: number;
+      kafka_offset: string;
+      event_id: string;
+      envelope_sha256: string;
       partition_key: string;
-      event_envelope: { eventName?: string; payload?: unknown };
     }>(
-      "SELECT partition_key,event_envelope FROM event_store.events WHERE event_id=$1",
-      [eventId],
-    );
-    const row = event.rows[0];
-    const payload = row?.event_envelope.payload as
-      | { replayId?: unknown; partition?: unknown }
-      | undefined;
-    if (
-      row === undefined ||
-      row.event_envelope.eventName !== "system.replaybarrier" ||
-      payload?.replayId !== identity.replayId ||
-      payload.partition !== String(partition) ||
-      kafkaDefaultPartition(row.partition_key) !== partition
-    )
-      throw new Error("replay barrier does not match its canonical event");
-    await this.pool.query(
-      `INSERT INTO projection_runtime.replay_barriers(projection_name,generation_id,partition_no,event_id,topic_name,kafka_offset,processed_at)
-       VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()) ON CONFLICT DO NOTHING`,
+      `SELECT i.topic_name,i.partition_no,i.kafka_offset,i.event_id,i.envelope_sha256,e.partition_key
+       FROM event_store.events e
+       JOIN projection_runtime.inbox i ON i.event_id=e.event_id AND i.envelope_sha256=e.envelope_sha256
+       JOIN projection_runtime.checkpoints c ON c.projection_name=i.projection_name
+         AND c.generation_id=i.generation_id AND c.topic_name=i.topic_name AND c.partition_no=i.partition_no
+       WHERE i.projection_name=$1 AND i.generation_id=$2 AND i.topic_name=$3
+         AND e.event_name='system.replaybarrier' AND e.event_envelope->'payload'->>'replayId'=$4
+         AND e.event_envelope->'payload'->>'partition'=i.partition_no::text
+         AND c.next_offset>i.kafka_offset ORDER BY i.partition_no`,
       [
         identity.projectionName,
         identity.generationId,
-        partition,
-        eventId,
-        record.topic,
-        offset.toString(),
+        replayTopicName(identity.replayId),
+        identity.replayId,
       ],
+    );
+    return rows.filter(
+      (row) => kafkaDefaultPartition(row.partition_key) === row.partition_no,
     );
   }
 
@@ -404,67 +433,281 @@ export class ReplayCoordinator {
     identity: ReplayIdentity,
     verification: ReplayVerification,
   ): Promise<void> {
-    const [kafkaLag, checksums] = await Promise.all([
-      verification.kafkaLag(),
-      verification.checksums(),
-    ]);
+    const kafkaLag = await verification.kafkaLag();
     if (kafkaLag !== 0n) throw new Error(`replay Kafka lag is ${kafkaLag}`);
-    if (checksums.expected !== checksums.actual)
-      throw new Error("replay checksum differs from full fold");
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const barriers = await client.query<{
-        count: number;
-        topic_name: string | null;
-        partition_no: number;
-        kafka_offset: string | null;
-      }>(
-        `SELECT count(*)::int AS count FROM projection_runtime.replay_barriers
-         WHERE projection_name=$1 AND generation_id=$2`,
-        [identity.projectionName, identity.generationId],
-      );
-      if (barriers.rows[0]?.count !== 24)
-        throw new Error("all 24 replay barriers must be processed");
-      const barrierOffsets = await client.query<{
-        topic_name: string | null;
-        partition_no: number;
-        kafka_offset: string | null;
-      }>(
-        `SELECT topic_name,partition_no,kafka_offset FROM projection_runtime.replay_barriers
-         WHERE projection_name=$1 AND generation_id=$2 ORDER BY partition_no`,
-        [identity.projectionName, identity.generationId],
-      );
+    await this.withGenerationFence(identity, async (client) => {
+      const barriers = await this.durableBarriers(client, identity);
+      if (
+        barriers.length !== kafkaPartitionCount ||
+        new Set(barriers.map((row) => row.partition_no)).size !==
+          kafkaPartitionCount
+      )
+        throw new Error(
+          "all 24 replay barriers must be processed in committed model transactions",
+        );
+      if (verification.consumerGroupId !== replayConsumerGroupId(identity))
+        throw new Error("unexpected replay consumer group");
       await this.assertBarrierOffsetsCommitted(
         identity,
         verification.consumerGroupId,
-        barrierOffsets.rows,
+        barriers,
       );
-      const failures = await client.query<{ count: number }>(
-        `SELECT count(*)::int AS count FROM projection_runtime.failures
-         WHERE projection_name=$1 AND generation_id=$2`,
-        [identity.projectionName, identity.generationId],
+      const reconciliation = await client.query<{
+        missing: boolean;
+        unknown: boolean;
+      }>(
+        `SELECT
+        EXISTS (SELECT 1 FROM event_store.events e WHERE NOT EXISTS (SELECT 1 FROM projection_runtime.inbox i WHERE i.projection_name=$1 AND i.generation_id=$2 AND i.topic_name=$3 AND i.event_id=e.event_id AND i.envelope_sha256=e.envelope_sha256)) AS missing,
+        EXISTS (SELECT 1 FROM projection_runtime.inbox i WHERE i.projection_name=$1 AND i.generation_id=$2 AND (i.topic_name<>$3 OR NOT EXISTS (SELECT 1 FROM event_store.events e WHERE e.event_id=i.event_id AND e.envelope_sha256=i.envelope_sha256))) AS unknown`,
+        [
+          identity.projectionName,
+          identity.generationId,
+          replayTopicName(identity.replayId),
+        ],
       );
-      if (failures.rows[0]?.count !== 0)
-        throw new Error("replay generation has failures");
+      if (
+        reconciliation.rows[0]?.missing !== false ||
+        reconciliation.rows[0]?.unknown !== false
+      )
+        throw new Error(
+          "replay event-id and hash reconciliation is incomplete",
+        );
+      await this.assertVerifiedModel(client, identity, verification.checksums);
+      await this.seedLiveCheckpoints(
+        client,
+        identity,
+        verification.liveClusterEpoch,
+      );
+      // Materialize only independently verified durable evidence. Old observer
+      // rows are replaced, including those left by earlier implementations.
       await client.query(
-        "UPDATE projection_runtime.generations SET status='retired' WHERE projection_name=$1 AND status='active'",
-        [identity.projectionName],
-      );
-      const activated = await client.query(
-        `UPDATE projection_runtime.generations SET status='active',activated_at=clock_timestamp()
-         WHERE projection_name=$1 AND generation_id=$2 AND status='building'`,
+        "DELETE FROM projection_runtime.replay_barriers WHERE projection_name=$1 AND generation_id=$2",
         [identity.projectionName, identity.generationId],
       );
-      if (activated.rowCount !== 1)
+      for (const row of barriers)
+        await client.query(
+          `INSERT INTO projection_runtime.replay_barriers(projection_name,generation_id,partition_no,event_id,topic_name,kafka_offset,processed_at) VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp())`,
+          [
+            identity.projectionName,
+            identity.generationId,
+            row.partition_no,
+            row.event_id,
+            row.topic_name,
+            row.kafka_offset,
+          ],
+        );
+      await this.switchGeneration(client, identity);
+    });
+  }
+
+  /** Activate a completely captured namespace while the source is fenced.
+   * A late post-capture event is a refusal, not an online catch-up claim. */
+  async activateSourceManifest(
+    identity: GenerationIdentity,
+    verification: SourceManifestVerification,
+  ): Promise<void> {
+    if (
+      !/^[a-z][a-z0-9-]{1,62}$/.test(verification.namespace) ||
+      typeof verification.liveClusterEpoch !== "string" ||
+      verification.liveClusterEpoch.length < 1 ||
+      verification.liveClusterEpoch.length > 256
+    )
+      throw new Error(
+        "invalid source namespace or verified live cluster epoch",
+      );
+    await this.withGenerationFence(identity, async (client) => {
+      const manifest = await client.query<{
+        namespace: string;
+        event_count: string;
+        ready: boolean;
+      }>(
+        `SELECT namespace,event_count::text,(ready_at IS NOT NULL) AS ready
+         FROM projection_runtime.source_manifests WHERE projection_name=$1 AND generation_id=$2 FOR UPDATE`,
+        [identity.projectionName, identity.generationId],
+      );
+      const captured = manifest.rows[0];
+      if (
+        captured?.namespace !== verification.namespace ||
+        captured.ready !== true
+      )
+        throw new Error("namespace manifest not ready");
+      const topic = `source-manifest:${verification.namespace}`;
+      const checkpoint = await client.query<{ next_offset: string }>(
+        "SELECT next_offset::text FROM projection_runtime.checkpoints WHERE projection_name=$1 AND generation_id=$2 AND topic_name=$3 AND partition_no=0 FOR UPDATE",
+        [identity.projectionName, identity.generationId, topic],
+      );
+      if (checkpoint.rows[0]?.next_offset !== captured.event_count)
+        throw new Error("namespace manifest checkpoint incomplete");
+      // The proof fixes both the current canonical source set and each
+      // manifest ordinal. A forged ready marker or inbox position cannot pass.
+      const proof = await client.query<{
+        missing: boolean;
+        unknown: boolean;
+        manifest_mismatch: boolean;
+        manifest_count: string;
+      }>(
+        `SELECT
+         EXISTS (SELECT 1 FROM event_store.events e WHERE e.namespace=$3 AND NOT EXISTS (
+           SELECT 1 FROM projection_runtime.inbox i WHERE i.projection_name=$1 AND i.generation_id=$2 AND i.topic_name=$4 AND i.partition_no=0 AND i.event_id=e.event_id AND i.envelope_sha256=e.envelope_sha256)) AS missing,
+         EXISTS (SELECT 1 FROM projection_runtime.inbox i WHERE i.projection_name=$1 AND i.generation_id=$2 AND
+           (i.topic_name<>$4 OR i.partition_no<>0 OR NOT EXISTS (SELECT 1 FROM event_store.events e WHERE e.namespace=$3 AND e.event_id=i.event_id AND e.envelope_sha256=i.envelope_sha256) OR NOT EXISTS (SELECT 1 FROM projection_runtime.source_manifest_events m WHERE m.projection_name=$1 AND m.generation_id=$2 AND m.ordinal=i.kafka_offset AND (m.event_envelope->>'eventId')=i.event_id::text AND m.envelope_sha256=i.envelope_sha256))) AS unknown,
+         EXISTS (SELECT 1 FROM projection_runtime.source_manifest_events m WHERE m.projection_name=$1 AND m.generation_id=$2 AND (m.ordinal >= $5::bigint OR NOT EXISTS (
+           SELECT 1 FROM projection_runtime.inbox i WHERE i.projection_name=$1 AND i.generation_id=$2 AND i.topic_name=$4 AND i.partition_no=0 AND i.kafka_offset=m.ordinal AND i.event_id::text=(m.event_envelope->>'eventId') AND i.envelope_sha256=m.envelope_sha256))) AS manifest_mismatch,
+         (SELECT count(*)::text FROM projection_runtime.source_manifest_events m WHERE m.projection_name=$1 AND m.generation_id=$2) AS manifest_count`,
+        [
+          identity.projectionName,
+          identity.generationId,
+          verification.namespace,
+          topic,
+          captured.event_count,
+        ],
+      );
+      const row = proof.rows[0];
+      if (
+        row?.missing !== false ||
+        row.unknown !== false ||
+        row.manifest_mismatch !== false ||
+        row.manifest_count !== captured.event_count
+      )
+        throw new Error(
+          "source namespace event-id, hash and manifest reconciliation incomplete",
+        );
+      await this.assertVerifiedModel(client, identity, verification.checksums);
+      await this.seedLiveCheckpoints(
+        client,
+        identity,
+        verification.liveClusterEpoch,
+      );
+      await this.switchGeneration(client, identity);
+    });
+  }
+
+  private async withGenerationFence(
+    identity: GenerationIdentity,
+    verify: (client: PoolClient) => Promise<void>,
+  ): Promise<void> {
+    const client = await this.pool.connect();
+    let discard = false;
+    const absorbError = () => undefined;
+    client.on("error", absorbError);
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'; SET LOCAL idle_in_transaction_session_timeout='30s'",
+      );
+      // Source inserts and generation-fenced mutations remain blocked during
+      // canonical reconciliation and offset seeding. This is a write pause.
+      await client.query("LOCK TABLE event_store.events IN SHARE MODE");
+      const generation = await client.query<{ status: string }>(
+        "SELECT status FROM projection_runtime.generations WHERE projection_name=$1 AND generation_id=$2 FOR UPDATE",
+        [identity.projectionName, identity.generationId],
+      );
+      if (generation.rows[0]?.status !== "building")
         throw new Error("replay generation is not in building state");
+      await verify(client);
       await client.query("COMMIT");
     } catch (error) {
-      await client.query("ROLLBACK").catch(() => undefined);
+      await client.query("ROLLBACK").catch(() => {
+        discard = true;
+      });
       throw error;
     } finally {
-      client.release();
+      if (discard)
+        client.release(new Error("generation fence transaction interrupted"));
+      else {
+        client.off("error", absorbError);
+        client.release();
+      }
     }
+  }
+
+  private async assertVerifiedModel(
+    client: PoolClient,
+    identity: GenerationIdentity,
+    verifyChecksums: () => Promise<{ expected: string; actual: string }>,
+  ): Promise<void> {
+    const failures = await client.query<{ count: number }>(
+      "SELECT count(*)::int AS count FROM projection_runtime.failures WHERE projection_name=$1 AND generation_id=$2",
+      [identity.projectionName, identity.generationId],
+    );
+    if (failures.rows[0]?.count !== 0)
+      throw new Error("generation has failures");
+    const checksums = await verifyChecksums();
+    if (checksums.expected !== checksums.actual)
+      throw new Error("replay checksum differs from full fold");
+  }
+
+  private async seedLiveCheckpoints(
+    client: PoolClient,
+    identity: GenerationIdentity,
+    clusterEpoch?: string,
+  ): Promise<void> {
+    // Start live delivery at the retained low watermarks. Previously folded
+    // events deduplicate by event ID; events appended after this fence cannot
+    // precede the captured offsets. Retention loss later fails closed.
+    const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: this.brokers } });
+    const admin = kafka.admin();
+    await admin.connect();
+    try {
+      const topic = "event-store.events.v1";
+      if (clusterEpoch !== undefined) {
+        if (clusterEpoch.length < 1 || clusterEpoch.length > 256)
+          throw new Error("invalid live Kafka cluster epoch");
+        await client.query(
+          `INSERT INTO projection_runtime.transport_epochs(projection_name,generation_id,topic_name,cluster_epoch) VALUES ($1,$2,$3,$4)`,
+          [identity.projectionName, identity.generationId, topic, clusterEpoch],
+        );
+      }
+      const offsets = await admin.fetchTopicOffsets(topic, {
+        isolationLevel: KafkaJS.IsolationLevel.READ_COMMITTED,
+      });
+      if (
+        offsets.length !== kafkaPartitionCount ||
+        new Set(offsets.map((row) => row.partition)).size !==
+          kafkaPartitionCount ||
+        offsets.some(
+          (row) =>
+            !Number.isInteger(row.partition) ||
+            row.partition < 0 ||
+            row.partition >= kafkaPartitionCount,
+        )
+      )
+        throw new Error(
+          "live topic partition topology does not match event-store topology",
+        );
+      for (const row of offsets) {
+        if (row.low === undefined || BigInt(row.low) < 0n)
+          throw new Error("live topic low watermark unavailable");
+        await client.query(
+          `INSERT INTO projection_runtime.checkpoints(projection_name,generation_id,topic_name,partition_no,next_offset,updated_at) VALUES ($1,$2,$3,$4,$5,clock_timestamp())`,
+          [
+            identity.projectionName,
+            identity.generationId,
+            topic,
+            row.partition,
+            row.low,
+          ],
+        );
+      }
+    } finally {
+      await admin.disconnect();
+    }
+  }
+
+  private async switchGeneration(
+    client: PoolClient,
+    identity: GenerationIdentity,
+  ): Promise<void> {
+    await client.query(
+      "UPDATE projection_runtime.generations SET status='retired' WHERE projection_name=$1 AND status='active'",
+      [identity.projectionName],
+    );
+    const activated = await client.query(
+      "UPDATE projection_runtime.generations SET status='active',activated_at=clock_timestamp() WHERE projection_name=$1 AND generation_id=$2 AND status='building'",
+      [identity.projectionName, identity.generationId],
+    );
+    if (activated.rowCount !== 1)
+      throw new Error("replay generation is not in building state");
   }
 
   private async assertBarrierOffsetsCommitted(

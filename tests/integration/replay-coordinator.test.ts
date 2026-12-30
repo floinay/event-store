@@ -15,6 +15,7 @@ import {
   kafkaDefaultPartition,
   ReplayCoordinator,
   replayConnectorConfig,
+  replayConsumerGroupId,
   replayTopicName,
 } from "@event-store/replay";
 import { PostgresEventStore } from "@event-store/postgres-store";
@@ -62,9 +63,17 @@ function projectionRunner(
   topic: string,
   groupId: string,
   broker: string,
+  mode: "building" | "active" = "building",
 ): KafkaProjectionRunner {
   return new KafkaProjectionRunner(
-    { brokers: [broker], groupId, topic },
+    {
+      brokers: [broker],
+      groupId,
+      topic,
+      ...(mode === "building"
+        ? { replayBatch: {} }
+        : { requireActiveGeneration: true }),
+    },
     new ProjectionTransactionRunner(pool, identity, (event) => event),
     async (client, event) => {
       await client.query(
@@ -127,12 +136,25 @@ suite("replay coordinator", () => {
         "SELECT event_envelope FROM event_store.events WHERE event_id=$1",
         [barrier.eventId],
       );
-      await coordinator.recordBarrier(identity, {
-        topic: replayTopicName(identity.replayId),
-        partition: barrier.partition,
-        offset: barrier.partition,
-        value: JSON.stringify(row.rows[0]?.event_envelope),
-      });
+      await expect(
+        coordinator.recordBarrier(identity, {
+          topic: replayTopicName(identity.replayId),
+          partition: barrier.partition,
+          offset: barrier.partition,
+          value: canonicalJson(row.rows[0]?.event_envelope),
+        }),
+      ).rejects.toThrow("committed model transaction");
+      await pool.query(
+        `INSERT INTO projection_runtime.replay_barriers(projection_name,generation_id,partition_no,event_id,topic_name,kafka_offset,processed_at) VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp())`,
+        [
+          identity.projectionName,
+          identity.generationId,
+          barrier.partition,
+          barrier.eventId,
+          replayTopicName(identity.replayId),
+          barrier.partition,
+        ],
+      );
     }
     await expect(
       coordinator.activate(identity, {
@@ -140,7 +162,7 @@ suite("replay coordinator", () => {
         consumerGroupId: `replay-empty-${uuidv7()}`,
         checksums: async () => ({ expected: "same", actual: "same" }),
       }),
-    ).rejects.toThrow("was not consumed and committed");
+    ).rejects.toThrow("all 24 replay barriers");
   });
 
   it("appends one default-partitioner-verified barrier for every partition", async () => {
@@ -181,7 +203,7 @@ suite("replay coordinator", () => {
       pool,
       replayProjectionIdentity,
       replayTopicName(identity.replayId),
-      `replay-projection-${uuidv7()}`,
+      replayConsumerGroupId(identity),
       stack.kafkaBroker(),
     ).start();
     await coordinator.deployConnector(
@@ -242,12 +264,6 @@ suite("replay coordinator", () => {
               );
               expect(value).toBe(canonicalJson(stored.rows[0]?.event_envelope));
               expect(partition).toBe(barrier.partition);
-              await coordinator.recordBarrier(identity, {
-                topic: replayTopicName(identity.replayId),
-                partition,
-                offset: message.offset,
-                value: message.value ?? Buffer.alloc(0),
-              });
               received.add(barrier.eventId);
             }
             await consumer.commitOffsets([
@@ -268,14 +284,6 @@ suite("replay coordinator", () => {
         });
       });
       await consumer.disconnect();
-      expect(
-        (
-          await pool.query<{ count: number }>(
-            "SELECT count(*)::int AS count FROM projection_runtime.replay_barriers WHERE projection_name=$1 AND generation_id=$2",
-            [identity.projectionName, identity.generationId],
-          )
-        ).rows[0]?.count,
-      ).toBe(24);
       const expectedEvents = await pool.query<{ count: number }>(
         "SELECT count(*)::int AS count FROM event_store.events",
       );
@@ -290,14 +298,75 @@ suite("replay coordinator", () => {
           expectedEvents.rows[0]?.count === replay.rows[0]?.count
         );
       });
+      await expect(
+        coordinator.activate(identity, {
+          kafkaLag: async () => 0n,
+          consumerGroupId,
+          checksums: async () => ({ expected: "same", actual: "same" }),
+        }),
+      ).rejects.toThrow("unexpected replay consumer group");
       await coordinator.activate(identity, {
         kafkaLag: async () => 0n,
-        consumerGroupId,
+        consumerGroupId: replayConsumerGroupId(identity),
+        liveClusterEpoch: "verified-test-epoch",
         checksums: async () => ({
           expected: await fullFoldChecksum(pool),
           actual: await projectionChecksum(pool, identity.generationId),
         }),
       });
+      expect(
+        (
+          await pool.query<{ count: number }>(
+            "SELECT count(*)::int AS count FROM projection_runtime.replay_barriers WHERE projection_name=$1 AND generation_id=$2",
+            [identity.projectionName, identity.generationId],
+          )
+        ).rows[0]?.count,
+      ).toBe(24);
+      expect(
+        (
+          await pool.query<{ status: string }>(
+            "SELECT status FROM projection_runtime.generations WHERE projection_name=$1 AND generation_id=$2",
+            [identity.projectionName, identity.generationId],
+          )
+        ).rows[0]?.status,
+      ).toBe("active");
+      expect(
+        (
+          await pool.query(
+            "SELECT cluster_epoch FROM projection_runtime.transport_epochs WHERE projection_name=$1 AND generation_id=$2 AND topic_name='event-store.events.v1'",
+            [identity.projectionName, identity.generationId],
+          )
+        ).rows,
+      ).toEqual([{ cluster_epoch: "verified-test-epoch" }]);
+      await replayProjection.disconnect();
+      const live = await projectionRunner(
+        pool,
+        replayProjectionIdentity,
+        "event-store.events.v1",
+        `live-after-replay-${uuidv7()}`,
+        stack.kafkaBroker(),
+        "active",
+      ).start();
+      try {
+        const appended = await appendReplayBarriers(
+          new PostgresEventStore(pool),
+          `after-${uuidv7().replaceAll("-", "").slice(-12)}`,
+        );
+        await eventually(
+          async () =>
+            (
+              await pool.query<{ count: number }>(
+                "SELECT count(*)::int AS count FROM replay_projection.events WHERE generation_id=$1 AND event_id=ANY($2::uuid[])",
+                [identity.generationId, appended.map((row) => row.eventId)],
+              )
+            ).rows[0]?.count === 24,
+        );
+        expect(await projectionChecksum(pool, identity.generationId)).toBe(
+          await fullFoldChecksum(pool),
+        );
+      } finally {
+        await live.disconnect();
+      }
     } finally {
       await consumer.disconnect().catch(() => undefined);
       await replayProjection.disconnect().catch(() => undefined);

@@ -22,5 +22,12 @@ export default [
       ],
     },
   },
+  {
+    files: [
+      "packages/row-replica/src/**/*.ts",
+      "tests/fixtures/browser/**/*.mjs",
+    ],
+    languageOptions: { globals: globals.browser },
+  },
   { ignores: ["**/dist/**", "node_modules/**"] },
 ];

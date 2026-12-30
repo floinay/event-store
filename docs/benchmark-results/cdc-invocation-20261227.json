@@ -1,0 +1,93 @@
+{
+  "commit": "597263afabf5d8359402305b4e10a3ef2a97d3da",
+  "environment": {
+    "platform": "Darwin 27.2.0 arm64",
+    "cpu": "Apple M3 Max",
+    "dockerCpus": 10,
+    "dockerMemoryBytes": 20676395008,
+    "node": "24.13.1",
+    "npm": "11.8.0",
+    "docker": "29.7.2",
+    "postgresql": "18.4",
+    "kafka": "4.3.1"
+  },
+  "parameters": {
+    "sampleCount": 200,
+    "batchSize": 1,
+    "payloadBytes": 128,
+    "streamCount": 1000,
+    "fault": "none",
+    "repeatsPerProfile": 1
+  },
+  "scope": "synthetic same-machine gRPC invocation/ACK and Kafka first receipt, no application/customer data, not projection commit or browser latency",
+  "profiles": [
+    {
+      "concurrency": 1,
+      "commitToKafka": {
+        "samples": 200,
+        "p50": 19,
+        "p95": 33,
+        "p99": 40,
+        "p999": 47,
+        "mean": 20.295
+      },
+      "invocationToKafka": {
+        "samples": 200,
+        "p50": 22.541416000000027,
+        "p95": 36.97737500000221,
+        "p99": 42.86216699999932,
+        "mean": 23.238492474999767
+      },
+      "deliveryHarness": {
+        "expectedEvents": 200,
+        "firstReceipts": 200,
+        "physicalDuplicates": 0,
+        "elapsedMs": 735.968458000003,
+        "deliveredEventsPerSecond": 271.750776580155,
+        "harnessCpuMs": 268.209,
+        "harnessRssBefore": 85196800,
+        "harnessRssAfter": 111968256
+      },
+      "appendAck": {
+        "samples": 200,
+        "p50": 3.294916999999259,
+        "p95": 4.828165999999328,
+        "p99": 6.696250000000873
+      }
+    },
+    {
+      "concurrency": 4,
+      "commitToKafka": {
+        "samples": 203,
+        "p50": 55,
+        "p95": 86,
+        "p99": 93,
+        "p999": 94,
+        "mean": 55.50246305418719
+      },
+      "invocationToKafka": {
+        "samples": 203,
+        "p50": 57.987708000000566,
+        "p95": 89.48933300000135,
+        "p99": 95.15199999999822,
+        "mean": 58.57092426600999
+      },
+      "deliveryHarness": {
+        "expectedEvents": 203,
+        "firstReceipts": 203,
+        "physicalDuplicates": 0,
+        "elapsedMs": 243.85216699999728,
+        "deliveredEventsPerSecond": 832.4715851305199,
+        "harnessCpuMs": 102.997,
+        "harnessRssBefore": 173899776,
+        "harnessRssAfter": 179847168
+      },
+      "appendAck": {
+        "samples": 203,
+        "p50": 2.9768330000006245,
+        "p95": 4.546999999998661,
+        "p99": 26.36016599999857
+      }
+    }
+  ]
+}

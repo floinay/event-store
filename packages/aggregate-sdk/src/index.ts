@@ -45,3 +45,5 @@ export function reconstruct<State, DomainEvent>(
   }
   return { state, revision: expected };
 }
+
+export * from "./versioning.js";

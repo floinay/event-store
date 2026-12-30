@@ -194,6 +194,8 @@ suite("PostgreSQL commit to Kafka consumer latency", () => {
       if (releaseLatencyProfile && durationMs < 1_800_000)
         throw new Error("release latency profile requires at least 30 minutes");
       const committed = new Map<string, number>();
+      const invokedMonotonic = new Map<string, number>();
+      const observedMonotonic = new Map<string, number>();
       const observed = new Map<string, number>();
       const observedCount = new Map<string, number>();
       const appendLatenciesMs: number[] = [];
@@ -230,11 +232,15 @@ suite("PostgreSQL commit to Kafka consumer latency", () => {
           eachMessage: async ({ message }) => {
             // Take this span before JSON parsing, schema validation or a handler.
             const receivedAt = Date.now();
+            const receivedMonotonic = performance.now();
             const eventId = headerText(message.headers?.id);
             if (eventId === undefined) return;
             // CDC is at-least-once: retain the first receipt for the transport
             // span while duplicates are verified at the projection inbox.
-            if (!observed.has(eventId)) observed.set(eventId, receivedAt);
+            if (!observed.has(eventId)) {
+              observed.set(eventId, receivedAt);
+              observedMonotonic.set(eventId, receivedMonotonic);
+            }
             observedCount.set(eventId, (observedCount.get(eventId) ?? 0) + 1);
             if (eventId === warmupEventId) warmupObserved();
             busyWork(consumerCpuWorkMs);
@@ -322,8 +328,10 @@ suite("PostgreSQL commit to Kafka consumer latency", () => {
             );
           stream.nextRevision += BigInt(batchSize);
           appendLatenciesMs.push(result.appendLatencyMs);
-          for (const eventId of result.eventIds)
+          for (const eventId of result.eventIds) {
             committed.set(eventId, result.commitEpochMs);
+            invokedMonotonic.set(eventId, result.invokedMonotonicMs);
+          }
         } finally {
           release();
         }
@@ -332,23 +340,31 @@ suite("PostgreSQL commit to Kafka consumer latency", () => {
         while (committed.size < sampleCount || performance.now() < deadline)
           await appendOne();
       };
+      const measurementStart = performance.now();
+      const cpuStart = process.cpuUsage();
+      const rssBefore = process.memoryUsage().rss;
       await Promise.all(Array.from({ length: concurrency }, worker));
       appendsFinished = true;
       await fault;
       if (allSamplesReceived(committed, observed)) received();
       await samplesReceived;
+      const elapsedMs = performance.now() - measurementStart;
+      const cpu = process.cpuUsage(cpuStart);
+      const rssAfter = process.memoryUsage().rss;
       await consumer.disconnect();
       const allSamples = [...committed].map(([eventId, committedAt]) => ({
         committedAt,
         observedAt: observed.get(eventId)!,
+        invokedMonotonicAt: invokedMonotonic.get(eventId)!,
+        observedMonotonicAt: observedMonotonic.get(eventId)!,
       }));
-      const samples = allSamples
-        .filter(
-          ({ committedAt, observedAt }) =>
-            faultWindow === undefined ||
-            observedAt <= faultWindow.startedAt ||
-            committedAt >= faultWindow.recoveredAt,
-        )
+      const steadySamples = allSamples.filter(
+        ({ committedAt, observedAt }) =>
+          faultWindow === undefined ||
+          observedAt <= faultWindow.startedAt ||
+          committedAt >= faultWindow.recoveredAt,
+      );
+      const samples = steadySamples
         .map(({ committedAt, observedAt }) => observedAt - committedAt)
         .sort((left, right) => left - right);
       const metrics = {
@@ -369,7 +385,44 @@ suite("PostgreSQL commit to Kafka consumer latency", () => {
         p95: percentile(appendSamples, 0.95),
         p99: percentile(appendSamples, 0.99),
       };
+      const invocationSamples = steadySamples
+        .map(
+          ({ invokedMonotonicAt, observedMonotonicAt }) =>
+            observedMonotonicAt - invokedMonotonicAt,
+        )
+        .sort((left, right) => left - right);
+      const invocationMetrics = {
+        samples: invocationSamples.length,
+        p50: percentile(invocationSamples, 0.5),
+        p95: percentile(invocationSamples, 0.95),
+        p99: percentile(invocationSamples, 0.99),
+        mean:
+          invocationSamples.reduce((sum, sample) => sum + sample, 0) /
+          invocationSamples.length,
+      };
+      const deliveryMetrics = {
+        expectedEvents: committed.size,
+        firstReceipts: [...committed.keys()].filter((eventId) =>
+          observed.has(eventId),
+        ).length,
+        physicalDuplicates: [...committed.keys()].reduce(
+          (count, eventId) =>
+            count + Math.max(0, (observedCount.get(eventId) ?? 0) - 1),
+          0,
+        ),
+        elapsedMs,
+        deliveredEventsPerSecond: (committed.size * 1000) / elapsedMs,
+        harnessCpuMs: (cpu.user + cpu.system) / 1000,
+        harnessRssBefore: rssBefore,
+        harnessRssAfter: rssAfter,
+      };
       console.info(`CDC latency metrics: ${JSON.stringify(metrics)}`);
+      console.info(
+        `Invocation-to-Kafka metrics: ${JSON.stringify(invocationMetrics)}`,
+      );
+      console.info(
+        `Delivery harness metrics: ${JSON.stringify(deliveryMetrics)}`,
+      );
       console.info(`Append latency metrics: ${JSON.stringify(appendMetrics)}`);
       expect(allSamples).toHaveLength(committed.size);
       expect(metrics.samples).toBeGreaterThanOrEqual(sampleCount);
@@ -386,6 +439,12 @@ suite("PostgreSQL commit to Kafka consumer latency", () => {
         ),
       ).toBe(true);
       expect(samples.every((sample) => sample >= 0)).toBe(true);
+      expect(invocationSamples).toHaveLength(samples.length);
+      expect(
+        invocationSamples.every(
+          (sample) => Number.isFinite(sample) && sample >= 0,
+        ),
+      ).toBe(true);
       // Shared GitHub runners measure delivery integrity and catch gross
       // regressions. The release profile runs on calibrated hardware and
       // enforces the production SLOs from monitoring.yaml.
@@ -426,6 +485,7 @@ function append(
   streamRevisions: string[];
   commitEpochMs: number;
   appendLatencyMs: number;
+  invokedMonotonicMs: number;
 }> {
   return new Promise((resolve, reject) => {
     const startedAt = performance.now();
@@ -487,6 +547,7 @@ function append(
           streamRevisions: streamRevisions as string[],
           commitEpochMs,
           appendLatencyMs: performance.now() - startedAt,
+          invokedMonotonicMs: startedAt,
         });
       },
     );

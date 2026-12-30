@@ -19,6 +19,19 @@ events to a Kafka consumer within a practical latency budget.
 
 ## Design
 
+See the [architecture and guarantees](docs/architecture.md) for sequence
+diagrams, failure boundaries and the rebuild/SSE demonstration.
+The [benchmark methodology](docs/benchmarks.md) distinguishes the measured
+transport span from projection and browser latency. The synthetic comparisons
+cover [projection transaction batching](docs/benchmarks.md#measured-incremental-row-journal-transactions),
+[typed routing and source backfill](docs/typed-dispatch-and-backfill.md),
+and [native IndexedDB replication](docs/row-replica-benchmark.md). These are
+measured comparisons with the previous public baseline, not a production SLO.
+The [matched-rate acceptance](docs/matched-rate-benchmark.md) records a
+PostgreSQL CPU tradeoff for batched mutation SQL. The previous per-row SQL
+default is preserved and batching is explicit opt-in; uniform resource savings
+are not established.
+
 ```text
 gRPC client
     │ append (idempotency + expected revision)
@@ -57,8 +70,29 @@ that proof.
   reconciliation and promotion-timeline proof.
 - The repository includes executable failure scenarios rather than relying on
   diagrams alone.
-- The latency probe measures the meaningful span: SQL commit completion to a
-  `read_committed` Kafka consumer receipt.
+- The latency probe separately measures SQL commit completion and client
+  invocation to a `read_committed` Kafka consumer receipt.
+
+## Library status
+
+This is a standalone repository/workspace reference, not a published npm
+package. Workspace packages are intentionally `private`; consumers can clone
+and build the repository. The original manifests have no formal package
+version. `npm run test:local-consumer` tests a temporary private SDK tarball
+slice and explicitly does not publish or version the real workspace.
+A registry release requires a separate versioned public API, dependency
+review and packaging acceptance. See
+[capability map](docs/capabilities.md), [validation and release boundaries](docs/reliability-evidence.md).
+
+## Synthetic inventory demo
+
+Run `npm run demo:inventory` after installing the dependencies to exercise the
+public aggregate and projection transformation APIs without Docker. See the
+[example](examples/inventory/README.md) for its explicit in-memory limitations.
+For a disposable local PostgreSQL database, `npm run demo:inventory-feed`
+illustrates the transactional snapshot/SSE protocol and reconnect behavior.
+For larger materialized collections, see [incremental row journals, stable
+paged snapshots and grouped SSE](docs/row-collections.md).
 
 ## Tests
 
