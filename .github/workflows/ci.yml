@@ -25,6 +25,7 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm run test:unit
+      - run: npm run test:local-consumer
       - run: >-
           RUN_INTEGRATION=true npx vitest run --no-file-parallelism
           tests/integration/cdc.test.ts

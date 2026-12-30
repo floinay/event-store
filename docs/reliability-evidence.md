@@ -353,7 +353,10 @@ checks. The working tree remained clean. Cloud Node 24.24.0/npm 11.21.3 differs
 from the repository-pinned Node 24.18.0; no exact-runtime or production SLO is
 claimed.
 
-## Nonpublishing external SDK consumer smoke
+## Nonpublishing external SDK consumer smoke (historical baseline)
+
+This section records the original proof of feasibility. For the current
+actual-manifest acceptance gate, see [private distribution preview](distribution.md).
 
 The exact source workspace packages remain intentionally private without
 formal package versions. `npm pack --dry-run --json` on the actual SDK and
@@ -375,12 +378,11 @@ Two bounded compatibility checks against the clean checkout passed:
    `npm ls --depth=0` passed. This tests package-boundary feasibility, not a
    release or a permanent change to package names/versions/exports.
 
-The [local consumer test tool](../tools/check-local-consumer.mjs) reproduces
-that staged smoke with `npm run test:local-consumer` after installing this
-workspace's dependencies. It creates and removes its own temporary directory;
-never publishes or alters the real manifests. Formal versioning, package
-contents/export review, dependency/security/license review and install tests
-for the complete server/runtime distribution remain separate release work.
+At the tested baseline, the local consumer test tool reproduced that staged
+smoke. The current `npm run test:local-consumer` instead validates all seven
+actual private manifests and compiled exports. The tool still creates and
+removes only its own temporary directory and never publishes. Dependency,
+security, license and production release review remain separate work.
 
 ## Terminal Kafka callback fence regression
 

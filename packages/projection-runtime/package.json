@@ -1,19 +1,32 @@
 {
   "name": "@event-store/projection-runtime",
+  "version": "0.1.0-alpha.0",
   "private": true,
   "type": "module",
   "exports": {
-    "types": "./src/index.ts",
-    "default": "./dist/index.js"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
   },
   "dependencies": {
     "@confluentinc/kafka-javascript": "1.10.0",
-    "@event-store/contracts": "*",
-    "@event-store/upcasting": "*",
+    "@event-store/contracts": "0.1.0-alpha.0",
+    "@event-store/upcasting": "0.1.0-alpha.0",
+    "@types/node": "24.10.1",
+    "@types/pg": "8.15.6",
     "pg": "8.22.0",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   },
-  "devDependencies": {
-    "@types/pg": "8.15.6"
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist/**/*.js",
+    "dist/**/*.d.ts",
+    "dist/**/*.map",
+    "src/**/*.ts"
+  ],
+  "engines": {
+    "node": ">=24.18.0 <25"
   }
 }

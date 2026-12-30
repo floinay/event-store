@@ -76,13 +76,17 @@ that proof.
 ## Library status
 
 This is a standalone repository/workspace reference, not a published npm
-package. Workspace packages are intentionally `private`; consumers can clone
-and build the repository. The original manifests have no formal package
-version. `npm run test:local-consumer` tests a temporary private SDK tarball
-slice and explicitly does not publish or version the real workspace.
-A registry release requires a separate versioned public API, dependency
-review and packaging acceptance. See
-[capability map](docs/capabilities.md), [validation and release boundaries](docs/reliability-evidence.md).
+package. The seven reusable packages are intentionally `private` and have
+lockstep preview versions. The service and operator tools are not part of
+the package distribution. Consumers can clone and build the repository, or
+test the actual private tarballs using `npm run test:local-consumer`; the
+smoke includes all seven package entry points from a separate installation.
+No publishing command is provided. See
+[private distribution preview](docs/distribution.md),
+[capability map](docs/capabilities.md) and
+[validation and release boundaries](docs/reliability-evidence.md).
+An npm release still requires a license, registry ownership, dependency and
+security review, a stable API decision and explicit release approval.
 
 ## Synthetic inventory demo
 
