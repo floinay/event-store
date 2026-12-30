@@ -7,8 +7,8 @@
     "default": "./dist/index.js"
   },
   "dependencies": {
-    "@event-store/contracts": "*",
-    "@event-store/postgres-store": "*",
+    "@event-store/contracts": "0.1.0-alpha.0",
+    "@event-store/postgres-store": "0.1.0-alpha.0",
     "pg": "8.22.0"
   },
   "devDependencies": {

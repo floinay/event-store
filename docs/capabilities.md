@@ -45,11 +45,13 @@ commands and verified results. Performance, deployment authorization,
 retention/cleanup schedules, query indexes, infrastructure failure modes,
 package release and production quotas require workload-specific acceptance.
 
-The independent SDK consumer smoke (`npm run test:local-consumer`) uses
-temporary private placeholder-version tarballs of the built contracts,
-aggregate SDK and browser replica, with all dependencies provided locally.
-It demonstrates external import/typecheck feasibility, not formal installable
-release metadata for these or the remaining server-side workspace packages.
+The independent consumer smoke (`npm run test:local-consumer`) packs the
+actual seven private, versioned library manifests and installs them outside
+the workspace. It verifies compiled declaration/runtime resolution, typed
+aggregate and projection dispatch, native Kafka import, the PostgreSQL API
+surface, upcasting and a browser-only typed replica. See the
+[private distribution preview](distribution.md) for reproducibility,
+remaining release boundaries and installation requirements.
 
 ## Representative full-stack caller contract
 
