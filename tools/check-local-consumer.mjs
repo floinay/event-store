@@ -1,12 +1,14 @@
 // Build and test the actual private workspace tarballs. Never publishes.
 import { spawnSync } from "node:child_process";
 import console from "node:console";
+import { createHash } from "node:crypto";
 import {
   cpSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -53,6 +55,32 @@ const npmRun = (args, cwd, capture = false) =>
     ? run(process.execPath, [npm, ...args], cwd, capture)
     : run("npm", args, cwd, capture);
 
+// Expected files are derived from the current TypeScript source, not from a
+// possibly stale dist directory. Refuse orphan output instead of deleting
+// files from a developer's working tree.
+function expectedPackageFiles(original) {
+  const expected = new Set(["package.json"]);
+  function visit(directory, prefix = "") {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const relative = prefix + entry.name;
+      if (entry.isSymbolicLink())
+        throw new Error(`unexpected source symlink: ${relative}`);
+      if (entry.isDirectory())
+        visit(join(directory, entry.name), relative + "/");
+      else if (entry.isFile() && relative.endsWith(".ts")) {
+        expected.add("src/" + relative);
+        if (!relative.endsWith(".d.ts")) {
+          const stem = "dist/" + relative.slice(0, -3);
+          for (const extension of [".js", ".js.map", ".d.ts", ".d.ts.map"])
+            expected.add(stem + extension);
+        }
+      }
+    }
+  }
+  visit(join(original, "src"));
+  return expected;
+}
+
 const tsconfig = {
   module: "NodeNext",
   moduleResolution: "NodeNext",
@@ -91,22 +119,30 @@ try {
         true,
       ),
     );
+    const expected = expectedPackageFiles(original);
+    const actual = new Set(artifact.files.map(({ path }) => path));
+    const missing = [...expected].filter((path) => !actual.has(path));
+    const unexpected = [...actual].filter(
+      (path) =>
+        !expected.has(path) && !/^(?:README|LICENSE)(?:\..+)?$/.test(path),
+    );
     if (
       artifact.name !== manifest.name ||
       artifact.version !== version ||
-      !artifact.files.some(({ path }) => path === "dist/index.js") ||
-      !artifact.files.some(({ path }) => path === "dist/index.d.ts") ||
-      artifact.files.some(
-        ({ path }) =>
-          path !== "package.json" &&
-          !/^(?:dist\/.+\.(?:js|d\.ts|map)|src\/.+\.ts|(?:README|LICENSE)(?:\..+)?)$/.test(
-            path,
-          ),
-      )
+      missing.length ||
+      unexpected.length
     )
-      throw new Error(`unexpected distribution files or metadata: ${name}`);
-    artifacts.push(join(tarballs, artifact.filename));
-    console.log(`packed ${artifact.name}@${version}: ${artifact.size} bytes`);
+      throw new Error(
+        `unexpected distribution files or metadata: ${name}; missing=${missing.join(",")} unexpected=${unexpected.join(",")}. Rebuild from a clean checkout if old generated outputs remain.`,
+      );
+    const tarball = join(tarballs, artifact.filename);
+    artifacts.push(tarball);
+    const sha256 = createHash("sha256")
+      .update(readFileSync(tarball))
+      .digest("hex");
+    console.log(
+      `packed ${artifact.name}@${version}: ${artifact.size} bytes, sha256=${sha256}`,
+    );
   }
   writeJson(join(consumer, "package.json"), {
     name: "event-store-private-tarball-smoke",

@@ -33,9 +33,14 @@ npm ci
 npm run test:local-consumer
 ```
 
-The test runs the normal TypeScript build, then `npm pack --ignore-scripts`
-against each **actual manifest**. It validates private/version/export/file
-metadata and installs the seven tarballs into a temporary non-workspace
+The test forces the TypeScript composite rebuild, then runs
+`npm pack --ignore-scripts` against each **actual manifest**. It compares
+packed file paths against the current source/expected build outputs,
+including both kinds of source maps. Missing or orphan generated files
+fail the smoke; it does not delete a developer’s existing outputs. Use a
+clean checkout if old generated files remain. It validates
+private/version/export metadata, prints SHA-256 of the exact tarballs,
+and installs them into a temporary non-workspace
 consumer with the ordinary third-party dependencies (including the
 Kafka native package install script). It checks that the packages are
 not workspace symlinks and verifies the complete dependency tree via
@@ -68,7 +73,7 @@ To prepare local tarballs, run the workspace build and then pack into a
 directory outside the source checkout:
 
 ```sh
-npm run build
+npm run test:local-consumer
 mkdir -p /tmp/event-store-private-preview
 for package in packages/*; do
   (cd "$package" && npm pack --ignore-scripts --pack-destination /tmp/event-store-private-preview)
@@ -87,7 +92,11 @@ application/operator concerns, not package installation side effects.
 No npm publish, dist-tag, release or production deployment is part of
 this preview. A public distribution still needs an explicit license and
 namespace ownership decision, a compatibility/versioning policy, a security
-and dependency review, and a tested publishing process. The event store's
+and dependency review, a frozen consumer lockfile and transitive SBOM
+(including the native runtime binary), tested publishing process and
+retained artifact SHA-256/provenance. This preview permits a new consumer
+to resolve compatible registry dependencies: it is not a frozen,
+network-isolated or reproducible public release artifact. The event store's
 online generation cutover, capacity/failure limits, and application-specific
 authorization are unrelated to the package format; they do not become
 production-ready merely because the libraries can be installed.
